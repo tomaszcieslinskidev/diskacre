@@ -1,7 +1,7 @@
 //! Metadata sampled on demand. No file data or directory enumeration here.
 use crate::{
     app::format_bytes,
-    scan::{ScanData, ScanId},
+    scan::{ScanId, SharedData},
     tree::NodeId,
     windows::metadata_handle,
 };
@@ -10,7 +10,7 @@ use std::{
     os::windows::io::AsRawHandle,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -162,6 +162,18 @@ impl Drop for Pending {
     }
 }
 
+/// Local date and time of a Unix timestamp, to the minute.
+pub fn stamp(unix: u32) -> String {
+    let mut text = date((i64::from(unix) + 11_644_473_600) * 10_000_000);
+    if unix == 0 {
+        return "—".into();
+    }
+    if text.len() == 19 {
+        text.truncate(16);
+    }
+    text
+}
+
 fn date(t: i64) -> String {
     if t <= 0 {
         return "—".into();
@@ -300,14 +312,9 @@ fn query(path: &Path, dir: bool, info: &mut Info) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn inspect(
-    data: &Mutex<ScanData>,
-    root: &Path,
-    id: NodeId,
-    cancel: &AtomicBool,
-) -> Option<Info> {
-    let (path, dir, bits, partial) = {
-        let d = data.lock().ok()?;
+pub fn inspect(data: &SharedData, root: &Path, id: NodeId, cancel: &AtomicBool) -> Option<Info> {
+    let (path, dir, bits, partial, stats) = {
+        let d = data.read().ok()?;
         let t = &d.tree;
         if !t.contains(id) {
             return None;
@@ -317,6 +324,7 @@ pub fn inspect(
             t.is_dir(id),
             t.attributes(id),
             t.total(id).incomplete,
+            t.dir_stats(id),
         )
     };
     let mut info = Info {
@@ -334,41 +342,24 @@ pub fn inspect(
         info.lines.push(info.summary.clone());
     }
     if dir {
-        const WALK_BATCH: usize = 16_384;
-        let mut files = 0u64;
-        let mut folders = 0u64;
-        let mut empty = 0u64;
-        let mut known = 0u128;
-        let mut sum = 0u128;
-        let mut cursor = id;
-        // Bound time under the shared lock and never allocate a list of descendants.
-        'walk: loop {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let d = data.lock().ok()?;
-            for _ in 0..WALK_BATCH {
-                let Some(next) = d.tree.next_in(id, cursor) else {
-                    break 'walk;
-                };
-                cursor = next;
-                if d.tree.is_dir(next) {
-                    folders += 1;
-                } else {
-                    files += 1;
-                    if let Some(n) = d.tree.file_bytes(next) {
-                        known += 1;
-                        sum += u128::from(n);
-                        empty += u64::from(n == 0);
-                    }
-                }
-            }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
         }
+        let stats = stats.unwrap_or_default();
         let suffix = if partial { " · niepełne" } else { "" };
-        info.summary = format!("Pliki {files} · foldery {folders}{suffix}");
+        info.summary = format!("Pliki {} · foldery {}{suffix}", stats.files, stats.folders);
         info.lines.insert(0, info.summary.clone());
-        info.lines.insert(1, format!("Puste pliki {empty}"));
-        if let Some(avg) = sum.checked_div(known) {
+        info.lines
+            .insert(1, format!("Puste pliki {}", stats.empty_files));
+        if stats.files > 0 {
+            if stats.unallocated == 0 {
+                let size = format_bytes(u128::from(stats.allocated));
+                info.lines.insert(2, format!("Na dysku {size}"));
+            }
+            info.lines
+                .insert(2, format!("Najnowsza zmiana pliku {}", stamp(stats.newest)));
+        }
+        if let Some(avg) = stats.bytes.checked_div(u128::from(stats.known_files)) {
             info.lines
                 .insert(2, format!("Średni plik {}", format_bytes(avg)));
         }
@@ -378,6 +369,7 @@ pub fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::ScanData;
 
     fn info(summary: &str) -> Info {
         Info {
@@ -481,7 +473,7 @@ mod tests {
         }
         data.tree.seal_dir(dir);
         data.tree.finalize();
-        let data = Mutex::new(data);
+        let data = SharedData::new(data);
         let root = std::env::temp_dir().join(format!(
             "analizator-dysku-missing-root-{}",
             std::process::id()
@@ -494,5 +486,45 @@ mod tests {
         assert!(info.lines[2].starts_with("Średni plik "));
         cancel.store(true, Ordering::Relaxed);
         assert!(inspect(&data, &root, dir, &cancel).is_none());
+    }
+
+    #[test]
+    fn inspect_directory_uses_tree_statistics() {
+        let mut data = ScanData::new(ScanId::next());
+        let root_id = data.tree.root();
+        let dir = data.tree.add_dir(root_id, &[u16::from(b'd')]);
+        let sub = data.tree.add_dir(dir, &[u16::from(b's')]);
+        data.tree.add_file(dir, &[u16::from(b'z')], Some(0));
+        data.tree
+            .add_file(dir, &[u16::from(b'f'), u16::from(b'5')], Some(5));
+        data.tree.add_file(dir, &[u16::from(b'u')], None);
+        data.tree.add_file(sub, &[u16::from(b't')], Some(10));
+        for id in [root_id, dir, sub] {
+            data.tree.seal_dir(id);
+        }
+        data.tree.finalize();
+        let data = SharedData::new(data);
+        let root = std::env::temp_dir().join(format!(
+            "analizator-dysku-missing-root-{}-nested",
+            std::process::id()
+        ));
+        let cancel = AtomicBool::new(false);
+
+        let info = inspect(&data, &root, dir, &cancel).unwrap();
+        assert_eq!(info.summary, "Pliki 4 · foldery 1 · niepełne");
+        assert_eq!(info.lines[0], info.summary);
+        assert_eq!(info.lines[1], "Puste pliki 1");
+        assert_eq!(
+            info.lines[2],
+            format!("Średni plik {}", crate::app::format_bytes(5))
+        );
+
+        let info = inspect(&data, &root, sub, &cancel).unwrap();
+        assert_eq!(info.summary, "Pliki 1 · foldery 0");
+        assert_eq!(info.lines[1], "Puste pliki 0");
+        assert_eq!(
+            info.lines[2],
+            format!("Średni plik {}", crate::app::format_bytes(10))
+        );
     }
 }

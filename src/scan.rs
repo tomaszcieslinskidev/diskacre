@@ -1,28 +1,28 @@
-//! Scan event protocol, per-generation scan state and a background scan session.
+//! Per-generation scan state and a background scan session.
+//!
+//! Scan workers store entries in the tree's arena themselves and post finished
+//! groups of siblings to an inbox. The session thread links those groups under
+//! the data lock, so the lock is held for a moment per folder, not per file.
 
-use crate::tree::{NodeId, Tree};
-use crate::windows::{Cursor, Directory, OpenDirectory};
-use crossbeam_channel::{
-    Receiver, RecvTimeoutError, SendTimeoutError, Sender, TryRecvError, bounded,
-};
-use std::collections::VecDeque;
+use crate::tree::{Arena, FileMeta, Found, NodeId, Siblings, Space, Tree, unix_seconds};
+use crate::walk::{Done, Folders, Sink, Tally, walk};
+use crate::windows::{Directory, Listing};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const BATCH_EVENTS: usize = 256;
-const BATCH_NAME_UNITS: usize = 32_768;
-const BACKPRESSURE_WAIT: Duration = Duration::from_millis(2);
+/// How often finished groups are linked into the shared tree.
 const SESSION_POLL: Duration = Duration::from_millis(5);
 const FINALIZE_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_FINALIZE_INTERVAL: Duration = Duration::from_millis(400);
 const SLOW_FINALIZE: Duration = Duration::from_millis(8);
 const FAST_FINALIZE: Duration = Duration::from_millis(2);
-const BATCH_NAMES_PREALLOCATED: usize = 8192;
+/// Groups linked in one go. The interface may take the lock in between.
+const APPLY_CHUNK: usize = 4096;
 
 static NEXT_SCAN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -84,6 +84,7 @@ pub(crate) enum IssueKind {
     NotFound,
     UnknownSize,
     NodeLimit,
+    Mft,
     Io,
 }
 
@@ -95,6 +96,7 @@ impl IssueKind {
             Self::NotFound => "wpis zniknął",
             Self::NodeLimit => "limit liczby wpisów",
             Self::UnknownSize => "nieznany rozmiar",
+            Self::Mft => "niepełny odczyt MFT",
             Self::Io => "błąd odczytu",
         }
     }
@@ -165,52 +167,24 @@ impl From<TerminalStatus> for ScanPhase {
     }
 }
 
-/// Batch event produced by a scan worker.
-#[derive(Clone, Debug)]
-pub(crate) enum Event {
-    File {
-        parent: usize,
-        units: usize,
-        attributes: u32,
-        bytes: Option<u64>,
-    },
-    Directory {
-        parent: usize,
-        units: usize,
-        attributes: u32,
-        state: DirectoryState,
-    },
-    Seal(usize),
-    Gap(usize, Issue),
-}
-
-/// State of a directory announced by the scanner.
-#[derive(Clone, Debug)]
-pub(crate) enum DirectoryState {
-    Scheduled(usize),
-    Skipped(Issue),
-}
-
-/// A bounded batch of file-system changes.
-#[derive(Default, Clone, Debug)]
+/// Changes prepared by scan workers. Groups keep the order in which they were
+/// posted, so a folder is always linked before its contents.
+#[derive(Default, Debug)]
 pub(crate) struct Batch {
-    pub(crate) events: Vec<Event>,
-    pub(crate) names: Vec<u16>,
-}
-
-impl Batch {
-    fn empty_preallocated() -> Self {
-        Self {
-            events: Vec::with_capacity(BATCH_EVENTS),
-            names: Vec::with_capacity(BATCH_NAMES_PREALLOCATED),
-        }
-    }
+    pub(crate) groups: Vec<Siblings>,
+    pub(crate) special: Vec<(NodeId, u64)>,
+    pub(crate) issues: Vec<CoverageIssue>,
 }
 
 /// A message delivered to the scan state.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) enum Message {
-    Change { generation: ScanId, batch: Batch },
+    /// Scans link finished groups directly instead.
+    #[cfg(test)]
+    Change {
+        generation: ScanId,
+        batch: Batch,
+    },
     Terminal(Terminal),
 }
 
@@ -227,15 +201,25 @@ pub(crate) struct ScanData {
     pub(crate) revision: u64,
     pub(crate) terminal: Option<Terminal>,
     pub(crate) elapsed_ms: Option<f64>,
-    started: Instant,
-    directory_ids: Vec<Option<NodeId>>,
+    pub(crate) apply_ms: f64,
+    pub(crate) finalize_ms: f64,
+    pub(crate) finalize_count: u64,
+    pub(crate) drain_ms: f64,
+    pub(crate) join_ms: f64,
+    pub(crate) batches: u64,
+    pub(crate) started: Instant,
+    pub(crate) mft: bool,
+    pub(crate) mft_progress: u8,
+    pub(crate) fallback: Option<String>,
     pub(crate) ram: Option<crate::ram::Probe>,
 }
 
 impl ScanData {
     pub(crate) fn new(generation: ScanId) -> Self {
-        let tree = Tree::new();
-        let directory_ids = vec![Some(tree.root())];
+        Self::with_tree(generation, Tree::new())
+    }
+
+    fn with_tree(generation: ScanId, tree: Tree) -> Self {
         Self {
             generation,
             tree,
@@ -248,10 +232,28 @@ impl ScanData {
             revision: 0,
             terminal: None,
             elapsed_ms: None,
+            apply_ms: 0.0,
+            finalize_ms: 0.0,
+            finalize_count: 0,
+            drain_ms: 0.0,
+            join_ms: 0.0,
+            batches: 0,
             started: Instant::now(),
-            directory_ids,
+            mft: false,
+            mft_progress: 0,
+            fallback: None,
             ram: None,
         }
+    }
+
+    pub(crate) fn publish_mft(&mut self) {
+        self.mft = true;
+        let stats = self.tree.dir_stats(self.tree.root()).unwrap_or_default();
+        self.files = stats.files;
+        self.directories = stats.folders + 1;
+        self.known_bytes = stats.bytes;
+        self.revision += 1;
+        self.trace_ram(None);
     }
 
     pub(crate) fn memory(&self) -> crate::ram::Scan {
@@ -270,7 +272,6 @@ impl ScanData {
             names,
             names_cap,
             auxiliary: self.tree.pending_bytes()
-                + self.directory_ids.capacity() * size_of::<Option<NodeId>>()
                 + self.issues.capacity() * size_of::<CoverageIssue>(),
         }
     }
@@ -297,9 +298,13 @@ impl ScanData {
     /// finalizes the tree before resolving the final status.
     pub(crate) fn accept(&mut self, message: Message) -> bool {
         match message {
+            #[cfg(test)]
             Message::Change { generation, batch } => {
-                let (accepted, _) = self.accept_change(generation, batch);
-                accepted
+                if generation != self.generation || self.terminal.is_some() {
+                    return false;
+                }
+                self.apply(batch);
+                true
             }
             Message::Terminal(mut terminal) => {
                 if terminal.generation != self.generation || self.terminal.is_some() {
@@ -309,7 +314,9 @@ impl ScanData {
                     self.tree.mark_gap(self.tree.root());
                 }
                 self.trace_ram(Some("finalize"));
+                let finalized = Instant::now();
                 self.tree.finalize();
+                self.record_finalize(finalized.elapsed());
                 let status = match terminal.status {
                     TerminalStatus::RootFailed => TerminalStatus::RootFailed,
                     TerminalStatus::Canceled => TerminalStatus::Canceled,
@@ -335,6 +342,55 @@ impl ScanData {
         }
     }
 
+    /// Replaces one folder with a newer scan of the same folder, made in a
+    /// [`Tree::fork`] of this tree.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    fn apply_branch(&mut self, node: NodeId, fresh: &mut ScanData) -> bool {
+        let root = fresh.tree.root();
+        let tree = std::mem::replace(&mut fresh.tree, Tree::new());
+        if !self.tree.graft(node, tree) {
+            return false;
+        }
+        self.issues.retain(|issue| issue.node != node);
+        self.drop_detached_issues();
+        self.issues
+            .extend(fresh.issues.iter().map(|issue| CoverageIssue {
+                node: if issue.node == root { node } else { issue.node },
+                ..*issue
+            }));
+        self.recount();
+        true
+    }
+
+    /// Forgets entries that were removed from the disk.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn remove_entries(&mut self, ids: &[NodeId]) {
+        self.tree.detach(ids);
+        self.drop_detached_issues();
+        self.recount();
+    }
+
+    fn drop_detached_issues(&mut self) {
+        let tree = &self.tree;
+        self.issues.retain(|issue| tree.attached(issue.node));
+    }
+
+    fn recount(&mut self) {
+        let root = self.tree.root();
+        let stats = self.tree.dir_stats(root).unwrap_or_default();
+        self.files = stats.files;
+        self.directories = stats.folders + 1;
+        self.known_bytes = stats.bytes;
+        if matches!(self.phase, ScanPhase::Complete | ScanPhase::Partial) {
+            self.phase = if self.issues.is_empty() && !self.tree.total(root).incomplete {
+                ScanPhase::Complete
+            } else {
+                ScanPhase::Partial
+            };
+        }
+        self.revision += 1;
+    }
+
     /// Requests cancellation. Only `Scanning` transitions to `Cancelling`.
     pub(crate) fn request_cancel(&mut self) {
         if self.terminal.is_some() {
@@ -346,124 +402,31 @@ impl ScanData {
         }
     }
 
-    /// Applies a change message and returns the emptied batch for recycling
-    /// together with whether the message was applied.
-    fn accept_change(&mut self, generation: ScanId, batch: Batch) -> (bool, Batch) {
-        if generation != self.generation || self.terminal.is_some() {
-            let mut batch = batch;
-            batch.events.clear();
-            batch.names.clear();
-            return (false, batch);
-        }
-        let batch = self.apply_batch(batch);
+    fn record_finalize(&mut self, took: Duration) {
+        self.finalize_ms += took.as_secs_f64() * 1000.0;
+        self.finalize_count += 1;
+    }
+
+    /// Links prepared groups into the tree.
+    fn apply(&mut self, mut batch: Batch) {
+        let started = Instant::now();
+        self.link(&batch.groups);
+        self.tree.commit_special(std::mem::take(&mut batch.special));
+        self.issues.append(&mut batch.issues);
+        self.batches += 1;
+        self.apply_ms += started.elapsed().as_secs_f64() * 1000.0;
         self.trace_ram(None);
         self.revision += 1;
-        (true, batch)
     }
 
-    /// Applies the events of `batch` and returns the batch with its buffers
-    /// emptied but their capacities preserved for recycling.
-    fn apply_batch(&mut self, mut batch: Batch) -> Batch {
-        let mut events = std::mem::take(&mut batch.events);
-        self.apply_events(&mut events, &batch.names);
-        batch.events = events;
-        batch.names.clear();
-        batch
-    }
-
-    fn apply_events(&mut self, events: &mut Vec<Event>, name_buffer: &[u16]) {
-        let mut names = name_buffer;
-        for event in events.drain(..) {
-            if self.tree.full() {
-                if self
-                    .issues
-                    .last()
-                    .is_some_and(|i| i.kind == IssueKind::NodeLimit)
-                {
-                    return;
-                }
-                if matches!(event, Event::Directory { .. } | Event::File { .. }) {
-                    let root = self.tree.root();
-                    self.tree.mark_gap(root);
-                    self.issues.push(CoverageIssue {
-                        node: root,
-                        kind: IssueKind::NodeLimit,
-                        os_code: None,
-                    });
-                    return;
-                }
-            }
-            match event {
-                Event::File {
-                    parent,
-                    units,
-                    attributes,
-                    bytes,
-                } => {
-                    let (name, rest) = names.split_at(units);
-                    names = rest;
-                    let parent_id = self.directory_id(parent);
-                    let id = self.tree.add_file(parent_id, name, bytes);
-                    self.tree.set_attributes(id, attributes);
-                    self.files += 1;
-                    match bytes {
-                        Some(bytes) => self.known_bytes += u128::from(bytes),
-                        None => self.issues.push(CoverageIssue {
-                            node: id,
-                            kind: IssueKind::UnknownSize,
-                            os_code: None,
-                        }),
-                    }
-                }
-                Event::Directory {
-                    parent,
-                    units,
-                    attributes,
-                    state,
-                } => {
-                    let (name, rest) = names.split_at(units);
-                    names = rest;
-                    let parent_id = self.directory_id(parent);
-                    let id = self.tree.add_dir(parent_id, name);
-                    self.tree.set_attributes(id, attributes);
-                    self.directories += 1;
-                    match state {
-                        DirectoryState::Scheduled(key) => {
-                            if key >= self.directory_ids.len() {
-                                self.directory_ids.resize(key + 1, None);
-                            }
-                            self.directory_ids[key] = Some(id);
-                        }
-                        DirectoryState::Skipped(issue) => self.issues.push(CoverageIssue {
-                            node: id,
-                            kind: issue.kind,
-                            os_code: issue.os_code,
-                        }),
-                    }
-                }
-                Event::Seal(key) => {
-                    let id = self.directory_id(key);
-                    self.tree.seal_dir(id);
-                }
-                Event::Gap(key, issue) => {
-                    let id = self.directory_id(key);
-                    self.tree.mark_gap(id);
-                    self.issues.push(CoverageIssue {
-                        node: id,
-                        kind: issue.kind,
-                        os_code: issue.os_code,
-                    });
-                }
-            }
+    fn link(&mut self, groups: &[Siblings]) {
+        for group in groups {
+            let (files, folders, bytes) = group.counts();
+            self.files += u64::from(files);
+            self.directories += u64::from(folders);
+            self.known_bytes += bytes;
+            self.tree.commit(*group);
         }
-    }
-
-    fn directory_id(&self, key: usize) -> NodeId {
-        self.directory_ids
-            .get(key)
-            .copied()
-            .flatten()
-            .expect("directory announced before its work was shared")
     }
 }
 
@@ -494,248 +457,153 @@ impl ScanController {
     }
 }
 
-/// Producer side of the bounded change channel plus its terminal slot.
-pub(crate) struct ChangeSender {
-    generation: ScanId,
-    sender: Sender<Batch>,
-    terminal: Arc<Mutex<Option<Terminal>>>,
+/// Per-worker writer of tree records.
+struct TreeSink<'a> {
+    arena: Arc<Arena>,
+    inbox: &'a Mutex<Batch>,
+    /// Newest group of the folder being read, not posted yet.
+    held: Option<Siblings>,
+    /// Last child stored for the folder being read.
+    tail: Option<NodeId>,
+    special: Vec<(NodeId, u64)>,
+    issues: Vec<CoverageIssue>,
 }
 
-impl Clone for ChangeSender {
-    fn clone(&self) -> Self {
+impl<'a> TreeSink<'a> {
+    fn new(arena: Arc<Arena>, inbox: &'a Mutex<Batch>) -> Self {
         Self {
-            generation: self.generation,
-            sender: self.sender.clone(),
-            terminal: Arc::clone(&self.terminal),
-        }
-    }
-}
-
-impl ChangeSender {
-    /// Sends a batch, waiting for capacity while checking cancellation.
-    pub(crate) fn send(&self, mut batch: Batch, cancelled: &AtomicBool) -> io::Result<()> {
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            match self.sender.send_timeout(batch, BACKPRESSURE_WAIT) {
-                Ok(()) => return Ok(()),
-                Err(SendTimeoutError::Timeout(pending)) => batch = pending,
-                Err(SendTimeoutError::Disconnected(_)) => {
-                    return Err(io::Error::other("scan receiver disconnected"));
-                }
-            }
+            arena,
+            inbox,
+            held: None,
+            tail: None,
+            special: Vec::new(),
+            issues: Vec::new(),
         }
     }
 
-    /// Publishes the single terminal and closes the data channel.
-    pub(crate) fn finish(self, status: TerminalStatus, reason: Option<String>) {
-        let Self {
-            generation,
-            sender,
-            terminal,
-        } = self;
-        {
-            let mut slot = lock_terminal(&terminal);
-            if slot.is_none() {
-                *slot = Some(Terminal {
-                    generation,
-                    status,
-                    reason,
-                });
-            }
+    /// Hands everything prepared so far to the session thread.
+    fn post(&mut self) {
+        let mut inbox = lock_inbox(self.inbox);
+        inbox.groups.extend(self.held.take());
+        inbox.special.append(&mut self.special);
+        inbox.issues.append(&mut self.issues);
+    }
+
+    fn close(&mut self, dir: NodeId, change: impl FnOnce(&mut Siblings)) {
+        change(self.held.get_or_insert_with(|| Siblings::none(dir)));
+        self.tail = None;
+        self.post();
+    }
+
+    fn issue(&mut self, node: NodeId, issue: Issue) {
+        self.issues.push(CoverageIssue {
+            node,
+            kind: issue.kind,
+            os_code: issue.os_code,
+        });
+    }
+}
+
+impl Sink for TreeSink<'_> {
+    type Dir = NodeId;
+
+    fn list(&mut self, dir: NodeId, listing: Listing<'_>, folders: &mut Folders<NodeId>) -> bool {
+        if listing.len() == 0 {
+            return true;
         }
-        drop(sender);
-    }
-}
-
-/// Consumer side of the bounded change channel and the terminal slot.
-pub(crate) struct ChangeReceiver {
-    generation: ScanId,
-    receiver: Receiver<Batch>,
-    terminal: Arc<Mutex<Option<Terminal>>>,
-    terminal_delivered: AtomicBool,
-}
-
-impl ChangeReceiver {
-    /// Returns changes in order, then exactly one terminal, then `None`.
-    pub(crate) fn recv(&self) -> Option<Message> {
-        match self.receiver.recv() {
-            Ok(batch) => Some(Message::Change {
-                generation: self.generation,
-                batch,
-            }),
-            Err(_) => {
-                if self.terminal_delivered.swap(true, Ordering::SeqCst) {
-                    return None;
-                }
-                let terminal = {
-                    let mut slot = lock_terminal(&self.terminal);
-                    slot.take()
-                };
-                Some(Message::Terminal(terminal.unwrap_or_else(|| Terminal {
-                    generation: self.generation,
-                    status: TerminalStatus::RootFailed,
-                    reason: Some("skan zakończył się bez terminala".into()),
-                })))
-            }
-        }
-    }
-}
-
-fn lock_terminal(slot: &Mutex<Option<Terminal>>) -> MutexGuard<'_, Option<Terminal>> {
-    slot.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-/// Creates a bounded change channel for one generation.
-pub(crate) fn channel(generation: ScanId, capacity: usize) -> (ChangeSender, ChangeReceiver) {
-    let (sender, receiver) = bounded::<Batch>(capacity);
-    let terminal = Arc::new(Mutex::new(None));
-    (
-        ChangeSender {
-            generation,
-            sender,
-            terminal: Arc::clone(&terminal),
-        },
-        ChangeReceiver {
-            generation,
-            receiver,
-            terminal,
-            terminal_delivered: AtomicBool::new(false),
-        },
-    )
-}
-
-/// Per-worker batch builder.
-pub(crate) struct Producer<'a> {
-    sender: ChangeSender,
-    next_key: &'a AtomicUsize,
-    cancelled: &'a AtomicBool,
-    batch: Batch,
-    recycle: Option<Receiver<Batch>>,
-}
-
-impl<'a> Producer<'a> {
-    pub(crate) fn new(
-        sender: ChangeSender,
-        next_key: &'a AtomicUsize,
-        cancelled: &'a AtomicBool,
-    ) -> Self {
-        Self {
-            sender,
-            next_key,
-            cancelled,
-            batch: Batch::empty_preallocated(),
-            recycle: None,
-        }
-    }
-
-    /// Enables reuse of batches returned by the consumer.
-    pub(crate) fn with_recycle(mut self, recycle: Receiver<Batch>) -> Self {
-        self.recycle = Some(recycle);
-        self
-    }
-
-    fn take_batch(&self) -> Batch {
-        let mut batch = match self.recycle.as_ref() {
-            Some(recycle) => recycle
-                .try_recv()
-                .unwrap_or_else(|_| Batch::empty_preallocated()),
-            None => Batch::empty_preallocated(),
+        let Some(claim) = self.arena.claim(listing.len(), listing.units) else {
+            self.issue(
+                dir,
+                Issue {
+                    kind: IssueKind::NodeLimit,
+                    os_code: None,
+                },
+            );
+            self.close(dir, |group| group.gap = true);
+            return false;
         };
-        batch.events.clear();
-        batch.names.clear();
-        batch
-    }
-
-    pub(crate) fn file(
-        &mut self,
-        parent: usize,
-        name: &[u16],
-        attributes: u32,
-        bytes: Option<u64>,
-    ) -> io::Result<()> {
-        self.push(
-            Event::File {
-                parent,
-                units: name.len(),
-                attributes,
+        let first = claim.id(0).index();
+        let issues = &mut self.issues;
+        let entries = listing.enumerate().map(|(index, entry)| {
+            let id = || NodeId::at(first + index);
+            let mut skip = |kind| {
+                issues.push(CoverageIssue {
+                    node: id(),
+                    kind,
+                    os_code: None,
+                });
+            };
+            if entry.directory {
+                if entry.reparse {
+                    skip(IssueKind::Reparse);
+                } else {
+                    folders.push(entry.name, id());
+                }
+                return Found {
+                    name: entry.name,
+                    folder: true,
+                    bytes: None,
+                    meta: FileMeta {
+                        attributes: entry.attributes,
+                        ..FileMeta::default()
+                    },
+                };
+            }
+            let bytes = u64::try_from(entry.len).ok();
+            if bytes.is_none() {
+                skip(IssueKind::UnknownSize);
+            }
+            Found {
+                name: entry.name,
+                folder: false,
                 bytes,
-            },
-            name,
-        )
-    }
-
-    pub(crate) fn directory(
-        &mut self,
-        parent: usize,
-        name: &[u16],
-        attributes: u32,
-    ) -> io::Result<usize> {
-        let key = self.next_key.fetch_add(1, Ordering::Relaxed);
-        self.push(
-            Event::Directory {
-                parent,
-                units: name.len(),
-                attributes,
-                state: DirectoryState::Scheduled(key),
-            },
-            name,
-        )?;
-        Ok(key)
-    }
-
-    pub(crate) fn skipped(
-        &mut self,
-        parent: usize,
-        name: &[u16],
-        attributes: u32,
-        issue: Issue,
-    ) -> io::Result<()> {
-        self.push(
-            Event::Directory {
-                parent,
-                units: name.len(),
-                attributes,
-                state: DirectoryState::Skipped(issue),
-            },
-            name,
-        )
-    }
-
-    pub(crate) fn seal(&mut self, key: usize) -> io::Result<()> {
-        self.push(Event::Seal(key), &[])
-    }
-
-    pub(crate) fn gap(&mut self, key: usize, issue: Issue) -> io::Result<()> {
-        self.push(Event::Gap(key, issue), &[])
-    }
-
-    fn push(&mut self, event: Event, name: &[u16]) -> io::Result<()> {
-        if self.batch.events.len() >= BATCH_EVENTS
-            || self.batch.names.len() + name.len() > BATCH_NAME_UNITS
-        {
-            self.flush()?;
+                meta: FileMeta {
+                    attributes: entry.attributes,
+                    modified: unix_seconds(entry.written),
+                    space: Space::new(u64::try_from(entry.allocated).ok()),
+                },
+            }
+        });
+        let mut group = claim.fill(dir, entries, &mut self.special);
+        group.previous = self.tail;
+        self.tail = group.last();
+        if let Some(earlier) = self.held.replace(group) {
+            lock_inbox(self.inbox).groups.push(earlier);
         }
-        self.batch.events.push(event);
-        self.batch.names.extend_from_slice(name);
-        Ok(())
+        // Another worker may visit a subfolder at once, so its record has to
+        // be posted first.
+        if group.counts().1 > 0 {
+            self.post();
+        }
+        true
     }
 
-    pub(crate) fn flush(&mut self) -> io::Result<()> {
-        if self.batch.events.is_empty() {
-            return Ok(());
-        }
-        let next = self.take_batch();
-        let batch = std::mem::replace(&mut self.batch, next);
-        self.sender.send(batch, self.cancelled)
+    fn sealed(&mut self, dir: NodeId) {
+        self.close(dir, |group| group.sealed = true);
     }
+
+    fn failed(&mut self, dir: NodeId, issue: Issue, opened: bool) {
+        self.issue(dir, issue);
+        // A folder that never opened stays unsealed, which already marks it.
+        self.close(dir, |group| group.gap = opened);
+    }
+}
+
+impl Drop for TreeSink<'_> {
+    /// Keeps entries read before a cancellation.
+    fn drop(&mut self) {
+        self.post();
+    }
+}
+
+fn lock_inbox(inbox: &Mutex<Batch>) -> MutexGuard<'_, Batch> {
+    inbox.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 /// Background scan session for the UI.
 pub(crate) struct ScanSession {
     generation: ScanId,
-    data: Arc<Mutex<ScanData>>,
+    data: Arc<SharedData>,
     cancelled: Arc<AtomicBool>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -743,32 +611,37 @@ pub(crate) struct ScanSession {
 impl ScanSession {
     /// Starts a scan in the background and returns immediately.
     pub(crate) fn start(root: PathBuf, workers: usize) -> Self {
+        Self::start_one(root, workers, false)
+    }
+
+    pub(crate) fn start_one(root: PathBuf, workers: usize, prefer_mft: bool) -> Self {
+        Self::spawn(Tree::new(), move |data, cancelled| {
+            if !(prefer_mft && try_mft(&root, data, cancelled)) {
+                run_session(root, workers, data, cancelled);
+            }
+        })
+    }
+
+    fn spawn(tree: Tree, run: impl FnOnce(&SharedData, &AtomicBool) + Send + 'static) -> Self {
         let generation = ScanId::next();
-        let data = Arc::new(Mutex::new(ScanData::new(generation)));
+        let data = Arc::new(RwLock::new(ScanData::with_tree(generation, tree)));
         let cancelled = Arc::new(AtomicBool::new(false));
         let thread_data = Arc::clone(&data);
         let thread_cancelled = Arc::clone(&cancelled);
-        let error_data = Arc::clone(&data);
-        let handle = match thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("disk-scan".into())
-            .spawn(move || run_session(root, workers, generation, thread_data, thread_cancelled))
-        {
-            Ok(handle) => Some(handle),
-            Err(error) => {
-                let mut data = lock_data(&error_data);
-                let _ = data.accept(Message::Terminal(Terminal {
-                    generation,
-                    status: TerminalStatus::RootFailed,
-                    reason: Some(error.to_string()),
-                }));
-                None
-            }
-        };
+            .spawn(move || {
+                crate::windows::hurry_this_thread();
+                run(&thread_data, &thread_cancelled);
+            });
+        if let Err(error) = &handle {
+            finish(&data, TerminalStatus::RootFailed, Some(error.to_string()));
+        }
         Self {
             generation,
             data,
             cancelled,
-            handle: Mutex::new(handle),
+            handle: Mutex::new(handle.ok()),
         }
     }
 
@@ -778,53 +651,29 @@ impl ScanSession {
     /// skipped directory children with a coverage issue. If no root opens, the scan
     /// ends with a single RootFailed terminal and an empty tree (only the root).
     pub(crate) fn start_roots(roots: Vec<PathBuf>, workers: usize) -> Self {
-        let generation = ScanId::next();
-        let data = Arc::new(Mutex::new(ScanData::new(generation)));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let thread_data = Arc::clone(&data);
-        let thread_cancelled = Arc::clone(&cancelled);
-        let error_data = Arc::clone(&data);
-        let handle = match thread::Builder::new()
-            .name("disk-scan".into())
-            .spawn(move || run_roots(roots, workers, generation, thread_data, thread_cancelled))
-        {
-            Ok(handle) => Some(handle),
-            Err(error) => {
-                let mut data = lock_data(&error_data);
-                let _ = data.accept(Message::Terminal(Terminal {
-                    generation,
-                    status: TerminalStatus::RootFailed,
-                    reason: Some(error.to_string()),
-                }));
-                None
-            }
-        };
-        Self {
-            generation,
-            data,
-            cancelled,
-            handle: Mutex::new(handle),
-        }
+        Self::spawn(Tree::new(), move |data, cancelled| {
+            run_roots(roots, workers, data, cancelled);
+        })
     }
 
     pub(crate) fn generation(&self) -> ScanId {
         self.generation
     }
 
-    pub(crate) fn data(&self) -> Arc<Mutex<ScanData>> {
+    pub(crate) fn data(&self) -> Arc<SharedData> {
         Arc::clone(&self.data)
     }
 
     /// Requests cancellation. Idempotent and has no effect after the terminal.
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
-        let mut data = lock_data(&self.data);
+        let mut data = write_data(&self.data);
         data.request_cancel();
     }
 
     #[allow(dead_code)] // Part of the scan API used by tests.
     pub(crate) fn is_finished(&self) -> bool {
-        lock_data(&self.data).phase.is_terminal()
+        read_data(&self.data).phase.is_terminal()
     }
 
     /// Blocks until the background scan has completed; safe to call repeatedly.
@@ -839,216 +688,96 @@ impl ScanSession {
     }
 }
 
-fn lock_data(data: &Mutex<ScanData>) -> MutexGuard<'_, ScanData> {
-    data.lock().unwrap_or_else(|error| error.into_inner())
+/// Background rescan of one folder inside a finished result.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) struct BranchRefresh {
+    session: Arc<ScanSession>,
+    result: Arc<Mutex<Option<Result<(), String>>>>,
 }
 
-struct Work {
-    directory: Directory,
-    key: usize,
-}
-
-struct Queue {
-    ready: VecDeque<Work>,
-    active: usize,
-}
-
-struct Pool {
-    state: Mutex<Queue>,
-    changed: Condvar,
-    workers: usize,
-}
-
-struct ActiveJob<'a>(&'a Pool);
-
-impl Drop for ActiveJob<'_> {
-    fn drop(&mut self) {
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        state.active -= 1;
-        if state.active == 0 {
-            self.0.changed.notify_all();
-        }
-    }
-}
-
-impl Pool {
-    fn new(root: Directory, workers: usize) -> Self {
-        Self::new_many(
-            vec![Work {
-                directory: root,
-                key: 0,
-            }],
-            workers,
-        )
-    }
-
-    fn new_many(works: Vec<Work>, workers: usize) -> Self {
-        Self {
-            state: Mutex::new(Queue {
-                ready: VecDeque::from(works),
-                active: 0,
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+impl BranchRefresh {
+    pub(crate) fn start(
+        target: Arc<SharedData>,
+        node: NodeId,
+        path: PathBuf,
+        workers: usize,
+    ) -> Self {
+        // The new records go next to the old ones, so adopting them later only
+        // relinks one folder.
+        let tree = read_data(&target).tree.fork();
+        let root = path.clone();
+        let session = Arc::new(match tree {
+            Some(tree) => ScanSession::spawn(tree, move |data, cancelled| {
+                run_session(root, workers, data, cancelled);
             }),
-            changed: Condvar::new(),
-            workers,
-        }
-    }
-
-    fn take(&self, cancelled: &AtomicBool) -> Option<(ActiveJob<'_>, Work)> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
-            if let Some(work) = state.ready.pop_front() {
-                state.active += 1;
-                return Some((ActiveJob(self), work));
-            }
-            if state.active == 0 {
-                return None;
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|error| error.into_inner());
-        }
-    }
-
-    // Keep the directory in the local DFS when the pool has no spare slot.
-    fn keep_local(&self, work: Work) -> Option<Work> {
-        if self.workers == 1 {
-            return Some(work);
-        }
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.active + state.ready.len() >= self.workers {
-            return Some(work);
-        }
-        state.ready.push_back(work);
-        self.changed.notify_one();
-        None
-    }
-
-    fn has_slot(&self) -> bool {
-        if self.workers == 1 {
-            return false;
-        }
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.active + state.ready.len() < self.workers
-    }
-}
-
-struct Frame {
-    work: Work,
-    cursor: Cursor,
-}
-
-struct WorkerCount<'a>(&'a AtomicUsize);
-
-impl Drop for WorkerCount<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-fn walk(
-    pool: &Pool,
-    root: Work,
-    producer: &mut Producer<'_>,
-    cancelled: &AtomicBool,
-) -> io::Result<()> {
-    let mut free: Vec<Cursor> = Vec::new();
-    let mut stack = vec![Frame {
-        work: root,
-        cursor: Cursor::new(),
-    }];
-    let mut queries = 0_u64;
-    while let Some(frame) = stack.last_mut() {
-        if cancelled.load(Ordering::Relaxed) {
-            break;
-        }
-        let key = frame.work.key;
-        let entry = match frame.cursor.next(&frame.work.directory, &mut queries) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => {
-                producer.seal(key)?;
-                if let Some(frame) = stack.pop() {
-                    free.push(frame.cursor);
-                }
-                continue;
-            }
-            Err(error) => {
-                producer.gap(key, Issue::from_io(&error))?;
-                if let Some(frame) = stack.pop() {
-                    free.push(frame.cursor);
-                }
-                continue;
-            }
+            None => ScanSession::start(root, workers),
+        });
+        let result = Arc::new(Mutex::new(None));
+        let (job, slot) = (Arc::clone(&session), Arc::clone(&result));
+        let run = move || {
+            job.wait();
+            crate::windows::hurry_this_thread();
+            let fresh = job.data();
+            let mut fresh = write_data(&fresh);
+            let phase = fresh.phase;
+            let outcome = match phase {
+                ScanPhase::Canceled => Err("Anulowano odświeżanie folderu.".to_owned()),
+                ScanPhase::RootFailed => match std::fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        write_data(&target).remove_entries(&[node]);
+                        Ok(())
+                    }
+                    _ => Err(format!(
+                        "Nie udało się odświeżyć folderu: {}",
+                        fresh.reason.as_deref().unwrap_or("błąd odczytu")
+                    )),
+                },
+                _ if write_data(&target).apply_branch(node, &mut fresh) => Ok(()),
+                _ => Err("Folder nie należy już do wyniku skanu.".to_owned()),
+            };
+            *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(outcome);
         };
-        if matches!(entry.name, [46] | [46, 46]) {
-            continue;
+        if thread::Builder::new()
+            .name("disk-refresh".into())
+            .spawn(run)
+            .is_err()
+        {
+            session.cancel();
+            *result.lock().unwrap_or_else(|error| error.into_inner()) =
+                Some(Err("Nie udało się uruchomić odświeżania.".to_owned()));
         }
-        if !entry.directory {
-            let bytes = u64::try_from(entry.len).ok();
-            producer.file(key, entry.name, entry.attributes, bytes)?;
-            continue;
-        }
-        if entry.reparse {
-            producer.skipped(key, entry.name, entry.attributes, Issue::REPARSE)?;
-            continue;
-        }
-        let child = match frame.work.directory.child(entry.name) {
-            Ok(OpenDirectory::Ready(child)) => Ok(child),
-            Ok(OpenDirectory::Reparse) => Err(Issue::REPARSE),
-            Err(error) => Err(Issue::from_io(&error)),
-        };
-        match child {
-            Ok(child) => {
-                let work = Work {
-                    directory: child,
-                    key: producer.directory(key, entry.name, entry.attributes)?,
-                };
-                let local = if pool.has_slot() {
-                    // Publish the directory before another worker can emit its children.
-                    producer.flush()?;
-                    pool.keep_local(work)
-                } else {
-                    Some(work)
-                };
-                if let Some(local) = local {
-                    let mut cursor = free.pop().unwrap_or_else(Cursor::new);
-                    cursor.reset();
-                    stack.push(Frame {
-                        work: local,
-                        cursor,
-                    });
-                }
-            }
-            Err(issue) => {
-                producer.skipped(key, entry.name, entry.attributes, issue)?;
-            }
-        }
+        Self { session, result }
     }
-    Ok(())
+
+    pub(crate) fn cancel(&self) {
+        self.session.cancel();
+    }
+
+    /// Number of files found so far.
+    pub(crate) fn files(&self) -> u64 {
+        read_data(&self.session.data).files
+    }
+
+    /// Outcome, delivered once after the tree was updated.
+    pub(crate) fn take(&self) -> Option<Result<(), String>> {
+        self.result
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
 }
 
-fn worker(pool: &Pool, mut producer: Producer<'_>, cancelled: &AtomicBool) -> io::Result<()> {
-    while let Some((_job, root)) = pool.take(cancelled) {
-        if let Err(error) = walk(pool, root, &mut producer, cancelled) {
-            if error.kind() == io::ErrorKind::Interrupted && cancelled.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            return Err(error);
-        }
-    }
-    if let Err(error) = producer.flush()
-        && !(error.kind() == io::ErrorKind::Interrupted && cancelled.load(Ordering::Relaxed))
-    {
-        return Err(error);
-    }
-    Ok(())
+/// Scan result shared by the scanner, the interface and background reports.
+/// Readers do not disturb each other, so a report cannot stall the window.
+pub(crate) type SharedData = RwLock<ScanData>;
+
+pub(crate) fn read_data(data: &SharedData) -> RwLockReadGuard<'_, ScanData> {
+    data.read().unwrap_or_else(|error| error.into_inner())
+}
+
+pub(crate) fn write_data(data: &SharedData) -> RwLockWriteGuard<'_, ScanData> {
+    data.write().unwrap_or_else(|error| error.into_inner())
 }
 
 fn next_finalize_interval(current: Duration, took: Duration) -> Duration {
@@ -1061,269 +790,306 @@ fn next_finalize_interval(current: Duration, took: Duration) -> Duration {
     }
 }
 
-fn apply_change(
-    data: &Mutex<ScanData>,
-    generation: ScanId,
-    batch: Batch,
-    last_finalize: &mut Instant,
-    finalize_interval: &mut Duration,
-) -> Batch {
-    let mut data = lock_data(data);
-    let (_, batch) = data.accept_change(generation, batch);
-    if last_finalize.elapsed() >= *finalize_interval {
-        let started = Instant::now();
-        data.tree.finalize();
-        *finalize_interval = next_finalize_interval(*finalize_interval, started.elapsed());
-        *last_finalize = Instant::now();
-    }
-    drop(data);
-    batch
-}
-
-fn utf16(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
-}
-
-struct FailedRoot {
-    label: String,
-    issue: Issue,
-    message: String,
-}
-
-fn publish_roots(
-    producer: &mut Producer<'_>,
-    opened: Vec<(String, Directory)>,
-    failed: &[FailedRoot],
-    works: &mut Vec<Work>,
-) -> io::Result<()> {
-    for (label, directory) in opened {
-        let key = producer.directory(0, &utf16(&label), 0)?;
-        works.push(Work { directory, key });
-    }
-    for root in failed {
-        producer.skipped(0, &utf16(&root.label), 0, root.issue)?;
-    }
-    producer.seal(0)?;
-    producer.flush()
-}
-
-fn drain_messages(receiver: &ChangeReceiver, data: &Mutex<ScanData>) {
-    while let Some(message) = receiver.recv() {
-        let terminal = matches!(message, Message::Terminal(_));
-        let mut data = lock_data(data);
-        let _ = data.accept(message);
-        if terminal {
-            break;
-        }
-    }
-}
-
-struct PoolRun {
-    generation: ScanId,
-    sender: ChangeSender,
-    receiver: ChangeReceiver,
-    data: Arc<Mutex<ScanData>>,
-    cancelled: Arc<AtomicBool>,
-}
-
-fn drive_pool(pool: &Pool, workers: usize, next_key: &AtomicUsize, run: PoolRun) {
-    let PoolRun {
+fn finish(data: &SharedData, status: TerminalStatus, reason: Option<String>) {
+    let mut data = write_data(data);
+    let generation = data.generation;
+    let _ = data.accept(Message::Terminal(Terminal {
         generation,
-        sender,
-        receiver,
-        data,
-        cancelled,
-    } = run;
-    let remaining = AtomicUsize::new(workers);
-    let (recycle_sender, recycle_receiver) = bounded::<Batch>(workers.saturating_mul(2).max(1));
-    thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for id in 0..workers {
-            let sender = sender.clone();
-            let recycle = recycle_receiver.clone();
-            let remaining_ref = &remaining;
-            let cancelled_ref = cancelled.as_ref();
-            let pool_ref = pool;
-            let next_key_ref = next_key;
-            match thread::Builder::new()
-                .name(format!("disk-scan-{id}"))
-                .spawn_scoped(scope, move || {
-                    let _guard = WorkerCount(remaining_ref);
-                    let producer =
-                        Producer::new(sender, next_key_ref, cancelled_ref).with_recycle(recycle);
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let _ = worker(pool_ref, producer, cancelled_ref);
-                    }));
-                }) {
-                Ok(handle) => handles.push(handle),
-                Err(_) => {
-                    remaining.fetch_sub(1, Ordering::Release);
-                }
-            }
-        }
+        status,
+        reason,
+    }));
+}
 
-        let mut last_finalize = Instant::now();
-        let mut finalize_interval = FINALIZE_INTERVAL;
-        loop {
-            let batch = match receiver.receiver.try_recv() {
-                Ok(batch) => Some(batch),
-                Err(TryRecvError::Empty) => {
-                    if remaining.load(Ordering::Acquire) == 0 {
-                        break;
-                    }
-                    match receiver.receiver.recv_timeout(SESSION_POLL) {
-                        Ok(batch) => Some(batch),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-                Err(TryRecvError::Disconnected) => break,
-            };
-            if let Some(batch) = batch {
-                let recycled = apply_change(
-                    &data,
-                    generation,
-                    batch,
-                    &mut last_finalize,
-                    &mut finalize_interval,
-                );
-                let _ = recycle_sender.try_send(recycled);
-            }
-        }
-        while let Ok(batch) = receiver.receiver.try_recv() {
-            let recycled = apply_change(
-                &data,
-                generation,
-                batch,
-                &mut last_finalize,
-                &mut finalize_interval,
-            );
-            let _ = recycle_sender.try_send(recycled);
-        }
+/// Links posted groups while the workers run and keeps the totals fresh.
+struct Linker<'a> {
+    data: &'a SharedData,
+    inbox: &'a Mutex<Batch>,
+    last_finalize: Instant,
+    interval: Duration,
+}
 
-        // Terminal acceptance finalizes once and derives Partial from gaps and issues.
+impl<'a> Linker<'a> {
+    fn new(data: &'a SharedData, inbox: &'a Mutex<Batch>) -> Self {
+        Self {
+            data,
+            inbox,
+            last_finalize: Instant::now(),
+            interval: FINALIZE_INTERVAL,
+        }
+    }
+
+    fn run(&mut self, done: &Done) {
+        while !done.wait(SESSION_POLL) {
+            self.link();
+        }
+        self.link();
+    }
+
+    fn link(&mut self) {
+        let mut batch = std::mem::take(&mut *lock_inbox(self.inbox));
+        if batch.groups.is_empty() {
+            return;
+        }
+        // Everything but the last chunk is linked in short steps. Issues refer
+        // to linked records, so they come with the last one.
+        while batch.groups.len() > APPLY_CHUNK {
+            let rest = batch.groups.split_off(APPLY_CHUNK);
+            let groups = std::mem::replace(&mut batch.groups, rest);
+            write_data(self.data).apply(Batch {
+                groups,
+                ..Batch::default()
+            });
+        }
+        let mut data = write_data(self.data);
+        data.apply(batch);
+        if self.last_finalize.elapsed() >= self.interval {
+            let started = Instant::now();
+            data.tree.finalize();
+            let took = started.elapsed();
+            data.record_finalize(took);
+            self.interval = next_finalize_interval(self.interval, took);
+            self.last_finalize = Instant::now();
+        }
+    }
+}
+
+/// Scans opened folders into the shared tree and publishes the terminal.
+fn scan_folders(
+    folders: Vec<(Directory, NodeId)>,
+    workers: usize,
+    data: &SharedData,
+    cancelled: &AtomicBool,
+) -> Tally {
+    let workers = workers.clamp(1, 256);
+    let arena = read_data(data).tree.arena();
+    let inbox = Mutex::new(Batch::default());
+    let sinks = (0..workers)
+        .map(|_| TreeSink::new(Arc::clone(&arena), &inbox))
+        .collect();
+    let mut drained = Instant::now();
+    let tally = walk(folders, sinks, cancelled, |done| {
+        let mut linker = Linker::new(data, &inbox);
+        linker.run(done);
+        drained = Instant::now();
+        // The terminal finalizes once and derives Partial from gaps and issues.
         let status = if cancelled.load(Ordering::Relaxed) {
             TerminalStatus::Canceled
         } else {
             TerminalStatus::Complete
         };
-        sender.finish(status, None);
-        drain_messages(&receiver, &data);
-        for handle in handles {
-            let _ = handle.join();
-        }
+        finish(data, status, None);
+        write_data(data).drain_ms = drained.elapsed().as_secs_f64() * 1000.0;
+        drained = Instant::now();
     });
+    write_data(data).join_ms = drained.elapsed().as_secs_f64() * 1000.0;
+    tally
 }
 
-fn run_roots(
-    roots: Vec<PathBuf>,
+/// Scans one folder on the calling thread, for the command line.
+pub(crate) fn capture(
+    root: Directory,
     workers: usize,
-    generation: ScanId,
-    data: Arc<Mutex<ScanData>>,
-    cancelled: Arc<AtomicBool>,
-) {
-    let root_count = roots.len();
-    let mut opened = Vec::new();
-    let mut failed = Vec::new();
-    for root in roots {
-        let label = root.display().to_string();
-        match Directory::root(&root) {
-            Ok(directory) => opened.push((label, directory)),
-            Err(error) => failed.push(FailedRoot {
-                label,
-                issue: Issue::from_io(&error),
-                message: error.to_string(),
-            }),
-        }
-    }
-    if opened.is_empty() {
-        let reason = if root_count == 1 && !failed.is_empty() {
-            failed[0].message.clone()
-        } else {
-            let first = failed
-                .first()
-                .map_or("brak korzeni", |root| root.message.as_str());
-            format!("Nie udało się otworzyć żadnego dysku: {first}")
-        };
-        let mut data = lock_data(&data);
-        let _ = data.accept(Message::Terminal(Terminal {
-            generation,
-            status: TerminalStatus::RootFailed,
-            reason: Some(reason),
-        }));
-        return;
-    }
-    let workers = workers.clamp(1, 256);
-    let (sender, receiver) = channel(generation, workers * 4);
-    let next_key = AtomicUsize::new(1);
-    let mut works = Vec::with_capacity(opened.len());
-    let setup = {
-        let mut producer = Producer::new(sender.clone(), &next_key, &cancelled);
-        publish_roots(&mut producer, opened, &failed, &mut works)
-    };
-    if let Err(error) = setup {
-        let status = if cancelled.load(Ordering::Relaxed) {
-            TerminalStatus::Canceled
-        } else {
-            TerminalStatus::Partial
-        };
-        sender.finish(status, Some(error.to_string()));
-        drain_messages(&receiver, &data);
-        return;
-    }
-    let pool = Pool::new_many(works, workers);
-    let run = PoolRun {
-        generation,
-        sender,
-        receiver,
-        data,
-        cancelled,
-    };
-    drive_pool(&pool, workers, &next_key, run);
+    cancelled: &AtomicBool,
+) -> (Tally, ScanData) {
+    let data = RwLock::new(ScanData::new(ScanId::next()));
+    let node = read_data(&data).tree.root();
+    let tally = scan_folders(vec![(root, node)], workers, &data, cancelled);
+    let data = data.into_inner();
+    (tally, data.unwrap_or_else(|error| error.into_inner()))
 }
 
-fn run_session(
-    root: PathBuf,
-    workers: usize,
-    generation: ScanId,
-    data: Arc<Mutex<ScanData>>,
-    cancelled: Arc<AtomicBool>,
-) {
-    let root_directory = match Directory::root(&root) {
-        Ok(directory) => directory,
-        Err(error) => {
-            let mut data = lock_data(&data);
-            let _ = data.accept(Message::Terminal(Terminal {
-                generation,
-                status: TerminalStatus::RootFailed,
-                reason: Some(error.to_string()),
-            }));
-            return;
+fn run_roots(roots: Vec<PathBuf>, workers: usize, data: &SharedData, cancelled: &AtomicBool) {
+    let single = roots.len() == 1;
+    let mut folders = Vec::new();
+    let mut failures = Vec::new();
+    {
+        let mut state = write_data(data);
+        let top = state.tree.root();
+        let opened: Vec<_> = roots.iter().map(|root| Directory::root(root)).collect();
+        if opened.iter().any(Result::is_ok) {
+            for (root, opened) in roots.iter().zip(opened) {
+                let label: Vec<u16> = root.display().to_string().encode_utf16().collect();
+                let node = state.tree.add_dir(top, &label);
+                state.directories += 1;
+                match opened {
+                    Ok(directory) => folders.push((directory, node)),
+                    Err(error) => {
+                        let issue = Issue::from_io(&error);
+                        state.issues.push(CoverageIssue {
+                            node,
+                            kind: issue.kind,
+                            os_code: issue.os_code,
+                        });
+                    }
+                }
+            }
+            state.tree.seal_dir(top);
+            state.revision += 1;
+        } else {
+            failures.extend(opened.into_iter().filter_map(Result::err));
         }
+    }
+    if folders.is_empty() {
+        let reason = match failures.first() {
+            Some(error) if single => error.to_string(),
+            Some(error) => format!("Nie udało się otworzyć żadnego dysku: {error}"),
+            None => "Nie udało się otworzyć żadnego dysku: brak korzeni".to_owned(),
+        };
+        finish(data, TerminalStatus::RootFailed, Some(reason));
+        return;
+    }
+    scan_folders(folders, workers, data, cancelled);
+}
+
+pub(crate) fn volume_root(root: &std::path::Path) -> Option<crate::mft::DriveLetter> {
+    let s = root.to_str()?;
+    if s.len() != 3 || !s.ends_with(['\\', '/']) {
+        return None;
+    }
+    crate::mft::parse_drive_argument(root.as_os_str()).ok()
+}
+
+fn try_mft(root: &std::path::Path, shared: &SharedData, cancelled: &AtomicBool) -> bool {
+    let Some(drive) = volume_root(root) else {
+        return false;
     };
-    let workers = workers.clamp(1, 256);
-    let (sender, receiver) = channel(generation, workers * 4);
-    let pool = Pool::new(root_directory, workers);
-    let next_key = AtomicUsize::new(1);
-    let run = PoolRun {
+    if !crate::mft::is_elevated() {
+        return false;
+    }
+    // A substituted drive can point at just one directory. Never widen its scope.
+    let name = [drive.volume_name().as_bytes()[0] as u16, 58, 0];
+    let mut target = [0u16; 512];
+    // SAFETY: NUL-terminated drive name and writable UTF-16 destination.
+    let n = unsafe {
+        windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW(
+            name.as_ptr(),
+            target.as_mut_ptr(),
+            target.len() as u32,
+        )
+    };
+    let device = String::from_utf16_lossy(&target[..n as usize]);
+    let suffix = device
+        .split('\0')
+        .next()
+        .unwrap_or_default()
+        .strip_prefix("\\Device\\HarddiskVolume");
+    if !suffix.is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())) {
+        write_data(shared).fallback = Some("MFT wymaga bezpośredniej litery wolumenu NTFS.".into());
+        return false;
+    }
+    let stop = || cancelled.load(Ordering::Relaxed);
+    let result = crate::mft::scan_live(drive, &stop, shared);
+    let mut data = write_data(shared);
+    // Fallback is safe only before publishing any IDs for this generation.
+    if let Err(err) = &result
+        && !data.mft
+        && !stop()
+    {
+        data.fallback = Some(err.message());
+        return false;
+    }
+    data.tree.finalize();
+    data.publish_mft();
+    let (status, reason) = match result {
+        _ if stop() => (TerminalStatus::Canceled, None),
+        Ok(s) if s.cancelled => (TerminalStatus::Canceled, None),
+        Ok(s) if crate::mft::is_complete(&data.tree, &s) => (TerminalStatus::Complete, None),
+        Ok(s) => (
+            TerminalStatus::Partial,
+            Some(format!(
+                "MFT: osierocone wpisy {}, błędne rekordy {}, pominięte punkty ponownej analizy {}.",
+                s.orphans, s.invalid, s.reparse_skipped
+            )),
+        ),
+        Err(e) => (TerminalStatus::Partial, Some(e.message())),
+    };
+    if status == TerminalStatus::Partial {
+        let node = data.tree.root();
+        data.tree.mark_gap(node);
+        data.issues.push(CoverageIssue {
+            node,
+            kind: IssueKind::Mft,
+            os_code: None,
+        });
+    }
+    let generation = data.generation;
+    data.accept(Message::Terminal(Terminal {
         generation,
-        sender,
-        receiver,
-        data,
-        cancelled,
-    };
-    drive_pool(&pool, workers, &next_key, run);
+        status,
+        reason,
+    }));
+    true
+}
+
+fn run_session(root: PathBuf, workers: usize, data: &SharedData, cancelled: &AtomicBool) {
+    match Directory::root(&root) {
+        Ok(directory) => {
+            let node = read_data(data).tree.root();
+            scan_folders(vec![(directory, node)], workers, data, cancelled);
+        }
+        Err(error) => finish(data, TerminalStatus::RootFailed, Some(error.to_string())),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tree::{Aggregate, NodeId};
-    use crossbeam_channel::bounded;
     use std::fs;
     use std::path::Path;
     use std::process::Command;
-    use std::time::Instant;
+
+    fn finish(refresh: &BranchRefresh) -> Result<(), String> {
+        loop {
+            if let Some(result) = refresh.take() {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn branch_refresh_updates_removes_and_reports_folders() {
+        let temp = TempDir::new("branch-refresh");
+        let sub = temp.path().join("sub");
+        fs::create_dir_all(sub.join("deep")).unwrap();
+        fs::write(temp.path().join("top"), [0; 10]).unwrap();
+        fs::write(sub.join("old"), [0; 20]).unwrap();
+        let session = ScanSession::start(temp.path().to_path_buf(), 2);
+        session.wait();
+        let data = session.data();
+        let (node, deep, revision) = {
+            let d = read_data(&data);
+            let node = d.tree.children(d.tree.root()).find(|&n| d.tree.is_dir(n));
+            let node = node.unwrap();
+            let deep = d.tree.children(node).find(|&n| d.tree.is_dir(n)).unwrap();
+            (node, deep, d.revision)
+        };
+        fs::remove_file(sub.join("old")).unwrap();
+        fs::write(sub.join("deep").join("new"), [0; 300]).unwrap();
+        let refresh = BranchRefresh::start(Arc::clone(&data), node, sub.clone(), 2);
+        finish(&refresh).unwrap();
+        assert_eq!(refresh.files(), 1);
+        {
+            let d = read_data(&data);
+            assert_eq!((d.files, d.directories, d.known_bytes), (2, 3, 310));
+            assert_eq!(d.phase, ScanPhase::Complete);
+            assert!(d.revision > revision && !d.tree.attached(deep));
+        }
+        // A folder replaced by nothing disappears from the result.
+        fs::remove_dir_all(&sub).unwrap();
+        finish(&BranchRefresh::start(
+            Arc::clone(&data),
+            node,
+            sub.clone(),
+            2,
+        ))
+        .unwrap();
+        assert_eq!(read_data(&data).known_bytes, 10);
+        fs::create_dir(&sub).unwrap();
+        let stale = finish(&BranchRefresh::start(Arc::clone(&data), node, sub, 2));
+        assert!(stale.is_err());
+    }
 
     struct TempDir {
         path: PathBuf,
@@ -1355,159 +1121,153 @@ mod tests {
         }
     }
 
-    fn file_batch(name: u16, bytes: u64) -> Batch {
-        Batch {
-            events: vec![Event::File {
-                parent: 0,
-                units: 1,
-                attributes: 0,
-                bytes: Some(bytes),
-            }],
-            names: vec![name],
+    fn file(name: &[u16], bytes: Option<u64>) -> Found<'_> {
+        Found {
+            name,
+            folder: false,
+            bytes,
+            meta: FileMeta::default(),
         }
     }
 
-    #[test]
-    fn channel_preserves_order_and_applies_backpressure() {
-        let generation = ScanId::next();
-        let (sender, receiver) = channel(generation, 2);
-        let cancelled = AtomicBool::new(false);
-        sender
-            .send(file_batch(u16::from(b'a'), 1), &cancelled)
-            .unwrap();
-        sender
-            .send(file_batch(u16::from(b'b'), 2), &cancelled)
-            .unwrap();
-        let (started_tx, started_rx) = bounded(1);
-        let (done_tx, done_rx) = bounded(1);
-        let handle = thread::spawn(move || {
-            let cancelled = AtomicBool::new(false);
-            started_tx.send(()).unwrap();
-            for (name, bytes) in [(b'c', 3_u64), (b'd', 4), (b'e', 5)] {
-                sender
-                    .send(file_batch(u16::from(name), bytes), &cancelled)
-                    .unwrap();
-            }
-            sender.finish(TerminalStatus::Complete, None);
-            done_tx.send(()).unwrap();
-        });
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(
-            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-            "producer finished while the channel was full"
-        );
-
-        let mut messages = Vec::new();
-        while let Some(message) = receiver.recv() {
-            messages.push(message);
-        }
-        handle.join().unwrap();
-
-        assert_eq!(messages.len(), 6);
-        let mut names = Vec::new();
-        let mut bytes = Vec::new();
-        for message in &messages[..5] {
-            match message {
-                Message::Change {
-                    generation: actual,
-                    batch,
-                } => {
-                    assert_eq!(*actual, generation);
-                    assert_eq!(batch.events.len(), 1);
-                    names.push(batch.names[0]);
-                    match &batch.events[0] {
-                        Event::File {
-                            bytes: Some(value), ..
-                        } => bytes.push(*value),
-                        _ => panic!("expected a file event"),
-                    }
-                }
-                _ => panic!("expected a change"),
-            }
-        }
-        let expected: Vec<u16> = "abcde".encode_utf16().collect();
-        assert_eq!(names, expected);
-        assert_eq!(bytes, [1, 2, 3, 4, 5]);
-        match &messages[5] {
-            Message::Terminal(terminal) => {
-                assert_eq!(terminal.generation, generation);
-                assert_eq!(terminal.status, TerminalStatus::Complete);
-                assert_eq!(terminal.reason, None);
-            }
-            _ => panic!("expected a terminal"),
-        }
-        assert!(receiver.recv().is_none());
-    }
-
-    #[test]
-    fn cancellation_unblocks_full_channel_and_keeps_accepted_data() {
-        let generation = ScanId::next();
-        let (sender, receiver) = channel(generation, 2);
-        let cancelled = AtomicBool::new(false);
-        sender
-            .send(file_batch(u16::from(b'a'), 11), &cancelled)
-            .unwrap();
-        sender
-            .send(file_batch(u16::from(b'b'), 6), &cancelled)
-            .unwrap();
-        let (started_tx, started_rx) = bounded(1);
-        let (finished_tx, finished_rx) = bounded(1);
-        let (outcome, delay) = thread::scope(|scope| {
-            let sender = sender.clone();
-            let cancelled = &cancelled;
-            scope.spawn(move || {
-                started_tx.send(()).unwrap();
-                let result = sender.send(file_batch(u16::from(b'c'), 200), cancelled);
-                finished_tx
-                    .send(result.map_err(|error| error.kind()))
-                    .unwrap();
+    /// One posted group with a single entry of the root folder.
+    fn batch(tree: &Tree, entry: Found<'_>, sealed: bool) -> Batch {
+        let mut batch = Batch::default();
+        let arena = tree.arena();
+        let claim = arena.claim(1, entry.name.len()).unwrap();
+        if entry.bytes.is_none() {
+            batch.issues.push(CoverageIssue {
+                node: claim.id(0),
+                kind: if entry.folder {
+                    IssueKind::Reparse
+                } else {
+                    IssueKind::UnknownSize
+                },
+                os_code: None,
             });
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert!(
-                finished_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-                "producer did not wait on the full channel"
-            );
-            let start = Instant::now();
-            cancelled.store(true, Ordering::Relaxed);
-            let outcome = finished_rx.recv_timeout(Duration::from_millis(500));
-            let delay = start.elapsed();
-            if outcome.is_err() {
-                let _ = receiver.receiver.try_recv();
-            }
-            (outcome.unwrap(), delay)
-        });
-        assert_eq!(outcome, Err(io::ErrorKind::Interrupted));
-        assert!(delay <= Duration::from_millis(500));
+        }
+        let mut group = claim.fill(tree.root(), std::iter::once(entry), &mut batch.special);
+        group.previous = tree.children(tree.root()).last();
+        group.sealed = sealed;
+        batch.groups.push(group);
+        batch
+    }
 
-        sender.finish(TerminalStatus::Canceled, None);
+    #[test]
+    fn cancelled_scan_keeps_linked_entries_and_reports_a_gap() {
+        let generation = ScanId::next();
         let mut data = ScanData::new(generation);
-        let mut sequence = Vec::new();
-        while let Some(message) = receiver.recv() {
-            match &message {
-                Message::Change { batch, .. } => sequence.push(batch.names[0]),
-                Message::Terminal(terminal) => {
-                    assert_eq!(terminal.generation, generation);
-                    assert_eq!(terminal.status, TerminalStatus::Canceled);
-                    sequence.push(u16::MAX);
+        for (name, bytes) in [(b'a', 11), (b'b', 6)] {
+            let batch = batch(&data.tree, file(&[u16::from(name)], Some(bytes)), false);
+            assert!(data.accept(Message::Change { generation, batch }));
+        }
+        assert!(data.accept(Message::Terminal(Terminal {
+            generation,
+            status: TerminalStatus::Canceled,
+            reason: None,
+        })));
+        assert_eq!(data.phase, ScanPhase::Canceled);
+        let root = data.tree.root();
+        assert_eq!(data.tree.total(root).known_bytes, Some(17));
+        assert!(data.tree.total(root).incomplete);
+        let tree = &data.tree;
+        let names: Vec<u16> = tree.children(root).map(|id| tree.name(id)[0]).collect();
+        assert_eq!(names, [u16::from(b'a'), u16::from(b'b')]);
+    }
+
+    /// Reads a real folder block by block through a sink.
+    fn list_folder(sink: &mut TreeSink<'_>, root: &Path, node: NodeId) -> usize {
+        let directory = Directory::root(root).unwrap();
+        let mut cursor = crate::windows::Cursor::new();
+        let mut folders = Folders::new();
+        let mut queries = 0;
+        let mut blocks = 0;
+        while let Some(listing) = cursor.fill(&directory, &mut queries).unwrap() {
+            assert!(sink.list(node, listing, &mut folders));
+            blocks += 1;
+        }
+        blocks
+    }
+
+    #[test]
+    fn sink_links_blocks_of_one_folder_and_posts_on_drop() {
+        let temp = TempDir::new("sink");
+        let long = "x".repeat(90);
+        for index in 0..500 {
+            fs::write(temp.path().join(format!("{index:03}{long}")), [1; 3]).unwrap();
+        }
+        let mut data = ScanData::new(ScanId::next());
+        let root = data.tree.root();
+        let inbox = Mutex::new(Batch::default());
+        let mut sink = TreeSink::new(data.tree.arena(), &inbox);
+        let blocks = list_folder(&mut sink, temp.path(), root);
+        assert!(blocks > 1, "the folder must span several blocks");
+        // The newest block waits for the end of the folder, but a cancelled
+        // worker still hands it over.
+        assert_eq!(lock_inbox(&inbox).groups.len(), blocks - 1);
+        drop(sink);
+        let batch = std::mem::take(&mut *lock_inbox(&inbox));
+        assert_eq!(batch.groups.len(), blocks);
+        data.apply(batch);
+        data.tree.finalize();
+        assert_eq!((data.files, data.known_bytes), (500, 1500));
+        assert_eq!(data.tree.children(root).count(), 500);
+        assert_eq!(data.tree.dir_stats(root).unwrap().files, 500);
+        assert!(data.tree.total(root).incomplete, "never sealed");
+    }
+
+    #[test]
+    fn sink_reports_folders_only_after_posting_them() {
+        let temp = TempDir::new("sink-order");
+        fs::create_dir(temp.path().join("sub")).unwrap();
+        let data = ScanData::new(ScanId::next());
+        let inbox = Mutex::new(Batch::default());
+        let mut sink = TreeSink::new(data.tree.arena(), &inbox);
+        list_folder(&mut sink, temp.path(), data.tree.root());
+        assert_eq!(lock_inbox(&inbox).groups.len(), 1);
+        sink.sealed(data.tree.root());
+        assert_eq!(lock_inbox(&inbox).groups.len(), 2);
+    }
+
+    #[test]
+    fn workers_agree_with_a_single_threaded_walk() {
+        let temp = TempDir::new("agree");
+        let mut expected = 0_u64;
+        for a in 0..12 {
+            for b in 0..a {
+                let folder = temp.path().join(format!("a{a}")).join(format!("b{b}"));
+                fs::create_dir_all(&folder).unwrap();
+                for c in 0..(a + b) % 5 {
+                    fs::write(folder.join(format!("c{c}")), vec![0; a * 10 + b]).unwrap();
+                    expected += (a * 10 + b) as u64;
                 }
             }
-            assert!(data.accept(message));
         }
-        assert_eq!(sequence, vec![u16::from(b'a'), u16::from(b'b'), u16::MAX]);
-        assert_eq!(data.phase, ScanPhase::Canceled);
-        assert_eq!(
-            data.terminal.as_ref().unwrap().status,
-            TerminalStatus::Canceled
-        );
-        let root_total = data.tree.total(data.tree.root());
-        assert_eq!(root_total.known_bytes, Some(17));
-        assert!(root_total.incomplete);
-        let names: Vec<u16> = data
-            .tree
-            .children(data.tree.root())
-            .map(|id| data.tree.name(id)[0])
-            .collect();
-        assert_eq!(names, vec![u16::from(b'a'), u16::from(b'b')]);
+        let describe = |workers| {
+            let session = ScanSession::start(temp.path().to_path_buf(), workers);
+            session.wait();
+            let data = session.data();
+            let data = read_data(&data);
+            assert_eq!(data.phase, ScanPhase::Complete);
+            assert_eq!(data.known_bytes, u128::from(expected));
+            let tree = &data.tree;
+            let mut rows: Vec<_> = (0..tree.len())
+                .map(NodeId::at)
+                .map(|id| {
+                    assert!(tree.attached(id));
+                    assert!(tree.parent(id).is_none_or(|parent| parent < id));
+                    let path = tree.path(id, Path::new("")).display().to_string();
+                    (path, tree.total(id), tree.dir_stats(id))
+                })
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(rows.len() as u64, data.files + data.directories);
+            rows
+        };
+        let single = describe(1);
+        for workers in [2, 9, 32] {
+            assert_eq!(describe(workers), single);
+        }
     }
 
     #[test]
@@ -1518,7 +1278,7 @@ mod tests {
 
         assert!(!controller.accept(Message::Change {
             generation: old,
-            batch: file_batch(u16::from(b'x'), 5),
+            batch: Batch::default(),
         }));
         assert_eq!(controller.data().revision, 0);
         assert_eq!(controller.data().tree.len(), 1);
@@ -1533,18 +1293,12 @@ mod tests {
         assert_eq!(controller.data().phase, ScanPhase::Scanning);
         assert!(controller.data().terminal.is_none());
 
-        let gap_batch = Batch {
-            events: vec![
-                Event::Directory {
-                    parent: 0,
-                    units: 1,
-                    attributes: 0,
-                    state: DirectoryState::Skipped(Issue::REPARSE),
-                },
-                Event::Seal(0),
-            ],
-            names: vec![u16::from(b'r')],
+        let name = [u16::from(b'r')];
+        let junction = Found {
+            folder: true,
+            ..file(&name, None)
         };
+        let gap_batch = batch(&controller.data().tree, junction, true);
         assert!(controller.accept(Message::Change {
             generation: current,
             batch: gap_batch,
@@ -1574,7 +1328,7 @@ mod tests {
 
         assert!(!controller.accept(Message::Change {
             generation: current,
-            batch: file_batch(u16::from(b'y'), 9),
+            batch: Batch::default(),
         }));
         assert!(!controller.accept(Message::Terminal(Terminal {
             generation: current,
@@ -1591,18 +1345,11 @@ mod tests {
     fn complete_terminal_is_degraded_when_coverage_has_a_gap() {
         let generation = ScanId::next();
         let mut controller = ScanController::new(generation);
-        let unknown = Batch {
-            events: vec![
-                Event::File {
-                    parent: 0,
-                    units: 1,
-                    attributes: 0,
-                    bytes: None,
-                },
-                Event::Seal(0),
-            ],
-            names: vec![u16::from(b'u')],
-        };
+        let unknown = batch(
+            &controller.data().tree,
+            file(&[u16::from(b'u')], None),
+            true,
+        );
         assert!(controller.accept(Message::Change {
             generation,
             batch: unknown,
@@ -1629,18 +1376,11 @@ mod tests {
 
         let generation = ScanId::next();
         let mut complete = ScanController::new(generation);
-        let clean = Batch {
-            events: vec![
-                Event::File {
-                    parent: 0,
-                    units: 1,
-                    attributes: 0,
-                    bytes: Some(4),
-                },
-                Event::Seal(0),
-            ],
-            names: vec![u16::from(b'f')],
-        };
+        let clean = batch(
+            &complete.data().tree,
+            file(&[u16::from(b'f')], Some(4)),
+            true,
+        );
         assert!(complete.accept(Message::Change {
             generation,
             batch: clean,
@@ -1668,18 +1408,9 @@ mod tests {
     fn controller_defers_finalize_until_terminal() {
         let generation = ScanId::next();
         let mut controller = ScanController::new(generation);
-        let batch = Batch {
-            events: vec![
-                Event::File {
-                    parent: 0,
-                    units: 1,
-                    attributes: 0,
-                    bytes: Some(10),
-                },
-                Event::Seal(0),
-            ],
-            names: vec![u16::from(b'f')],
-        };
+        let name = [u16::from(b'f')];
+        let entry = file(&name, Some(10));
+        let batch = batch(&controller.data().tree, entry, true);
         assert!(controller.accept(Message::Change { generation, batch }));
         assert_eq!(controller.data().revision, 1);
         assert!(controller.accept(Message::Terminal(Terminal {
@@ -1715,18 +1446,9 @@ mod tests {
     fn terminal_records_elapsed_ms() {
         let generation = ScanId::next();
         let mut controller = ScanController::new(generation);
-        let batch = Batch {
-            events: vec![
-                Event::File {
-                    parent: 0,
-                    units: 1,
-                    attributes: 0,
-                    bytes: Some(4),
-                },
-                Event::Seal(0),
-            ],
-            names: vec![u16::from(b'f')],
-        };
+        let name = [u16::from(b'f')];
+        let entry = file(&name, Some(4));
+        let batch = batch(&controller.data().tree, entry, true);
         assert!(controller.accept(Message::Change { generation, batch }));
         assert_eq!(controller.data().elapsed_ms, None);
 
@@ -1749,53 +1471,13 @@ mod tests {
     }
 
     #[test]
-    fn closed_channel_without_terminal_reports_protocol_failure() {
-        let generation = ScanId::next();
-        let (sender, receiver) = channel(generation, 2);
-        let cancelled = AtomicBool::new(false);
-        sender
-            .send(file_batch(u16::from(b'a'), 1), &cancelled)
-            .unwrap();
-        drop(sender);
-        match receiver.recv() {
-            Some(Message::Change {
-                generation: actual, ..
-            }) => assert_eq!(actual, generation),
-            other => panic!("expected a change, got {other:?}"),
-        }
-        match receiver.recv() {
-            Some(Message::Terminal(terminal)) => {
-                assert_eq!(terminal.generation, generation);
-                assert_eq!(terminal.status, TerminalStatus::RootFailed);
-                assert_eq!(
-                    terminal.reason.as_deref(),
-                    Some("skan zakończył się bez terminala")
-                );
-            }
-            other => panic!("expected a terminal, got {other:?}"),
-        }
-        assert!(receiver.recv().is_none());
-
-        let generation = ScanId::next();
-        let (sender, receiver) = channel(generation, 1);
-        drop(sender);
-        let terminal = match receiver.recv() {
-            Some(Message::Terminal(terminal)) => terminal,
-            other => panic!("expected a terminal, got {other:?}"),
-        };
-        assert_eq!(terminal.generation, generation);
-        assert_eq!(terminal.status, TerminalStatus::RootFailed);
-        assert!(receiver.recv().is_none());
-    }
-
-    #[test]
     fn session_reports_missing_root_as_root_failed() {
         let temp = TempDir::new("missing-root");
         let missing = temp.path().join("missing-dir");
         let session = ScanSession::start(missing, 2);
         session.wait();
         let arc = session.data();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.generation, session.generation());
         assert_eq!(data.phase, ScanPhase::RootFailed);
         assert!(data.reason.is_some());
@@ -1810,7 +1492,7 @@ mod tests {
 
         assert!(session.is_finished());
         session.cancel();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.phase, ScanPhase::RootFailed);
         assert_eq!(data.revision, 1);
     }
@@ -1829,7 +1511,7 @@ mod tests {
         session.wait();
         assert!(session.is_finished());
         let arc = session.data();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.phase, ScanPhase::Complete);
         let terminal = data.terminal.as_ref().expect("terminal");
         assert_eq!(terminal.generation, session.generation());
@@ -1861,7 +1543,7 @@ mod tests {
         session.wait();
         let data = session.data();
         let (sub, file) = {
-            let d = lock_data(&data);
+            let d = read_data(&data);
             let tree = &d.tree;
             let sub = tree
                 .children(tree.root())
@@ -1907,7 +1589,7 @@ mod tests {
         let session = ScanSession::start(temp.path().to_path_buf(), 1);
         session.wait();
         let arc = session.data();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.phase, ScanPhase::Complete);
         assert_eq!(
             data.terminal.as_ref().unwrap().status,
@@ -1953,7 +1635,7 @@ mod tests {
         let session = ScanSession::start(root, 2);
         session.wait();
         let arc = session.data();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.phase, ScanPhase::Partial);
         assert_eq!(
             data.terminal.as_ref().unwrap().status,
@@ -1982,14 +1664,14 @@ mod tests {
         session.wait();
         let arc = session.data();
         let (phase, revision) = {
-            let data = lock_data(&arc);
+            let data = read_data(&arc);
             (data.phase, data.revision)
         };
         assert_eq!(phase, ScanPhase::Complete);
 
         session.cancel();
         session.cancel();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.phase, phase);
         assert_eq!(data.revision, revision);
         assert_eq!(
@@ -2098,7 +1780,7 @@ mod tests {
         let session = ScanSession::start_roots(roots, 2);
         session.wait();
         let arc = session.data();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.generation, session.generation());
         assert_eq!(data.phase, ScanPhase::Complete);
         let terminal = data.terminal.as_ref().expect("terminal");
@@ -2146,7 +1828,7 @@ mod tests {
             ScanSession::start_roots(vec![existing.path().to_path_buf(), missing.clone()], 2);
         session.wait();
         let arc = session.data();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.phase, ScanPhase::Partial);
         assert_eq!(
             data.terminal.as_ref().unwrap().status,
@@ -2176,7 +1858,7 @@ mod tests {
         let session = ScanSession::start_roots(vec![first, second], 2);
         session.wait();
         let arc = session.data();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.phase, ScanPhase::RootFailed);
         assert!(data.reason.is_some());
         assert_eq!(data.tree.len(), 1);
@@ -2192,7 +1874,7 @@ mod tests {
         let session = ScanSession::start_roots(Vec::new(), 2);
         session.wait();
         let arc = session.data();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.phase, ScanPhase::RootFailed);
         assert!(data.reason.is_some());
         assert_eq!(data.tree.len(), 1);
@@ -2211,14 +1893,14 @@ mod tests {
         session.wait();
         let arc = session.data();
         let (phase, revision) = {
-            let data = lock_data(&arc);
+            let data = read_data(&arc);
             (data.phase, data.revision)
         };
         assert_eq!(phase, ScanPhase::Complete);
 
         session.cancel();
         session.cancel();
-        let data = lock_data(&arc);
+        let data = read_data(&arc);
         assert_eq!(data.phase, phase);
         assert_eq!(data.revision, revision);
         assert_eq!(
@@ -2228,68 +1910,35 @@ mod tests {
     }
 
     #[test]
-    fn producer_flush_preallocates_the_next_batch() {
-        let generation = ScanId::next();
-        let (sender, receiver) = channel(generation, 2);
-        let next_key = AtomicUsize::new(1);
-        let cancelled = AtomicBool::new(false);
-        let mut producer = Producer::new(sender, &next_key, &cancelled);
-        producer
-            .file(0, &[u16::from(b'a')], 0, Some(4))
-            .expect("file event enqueued");
-        producer.flush().expect("batch sent");
-        let batch = match receiver.recv() {
-            Some(Message::Change { batch, .. }) => batch,
-            other => panic!("expected a change, got {other:?}"),
+    fn linker_finalizes_only_after_interval() {
+        let data = RwLock::new(ScanData::new(ScanId::next()));
+        let inbox = Mutex::new(Batch::default());
+        let mut linker = Linker::new(&data, &inbox);
+        linker.link();
+        assert_eq!(read_data(&data).batches, 0);
+        let post = |letter: u8, bytes| {
+            let name = [u16::from(letter)];
+            let entry = file(&name, Some(bytes));
+            *lock_inbox(&inbox) = batch(&read_data(&data).tree, entry, true);
         };
-        assert_eq!(batch.events.len(), 1);
-        assert!(producer.batch.events.capacity() >= BATCH_EVENTS);
-        assert!(producer.batch.names.capacity() >= 2048);
-    }
-
-    #[test]
-    fn apply_change_finalizes_only_after_interval() {
-        let generation = ScanId::next();
-        let data = Mutex::new(ScanData::new(generation));
-        let sealed_file = |name: u16, bytes: u64| Batch {
-            events: vec![
-                Event::File {
-                    parent: 0,
-                    units: 1,
-                    attributes: 0,
-                    bytes: Some(bytes),
-                },
-                Event::Seal(0),
-            ],
-            names: vec![name],
-        };
-        let mut last_finalize = Instant::now();
-        let mut finalize_interval = FINALIZE_INTERVAL;
-        apply_change(
-            &data,
-            generation,
-            sealed_file(u16::from(b'a'), 10),
-            &mut last_finalize,
-            &mut finalize_interval,
-        );
+        post(b'a', 10);
+        linker.link();
         {
-            let guard = lock_data(&data);
-            assert_eq!(guard.files, 1);
-            assert_eq!(guard.known_bytes, 10);
-            // The aggregate was not recomputed on a change inside the interval.
+            let guard = read_data(&data);
+            assert_eq!((guard.files, guard.known_bytes), (1, 10));
+            assert_eq!((guard.batches, guard.finalize_count), (1, 0));
+            assert!(guard.apply_ms >= 0.0 && guard.apply_ms.is_finite());
+            // The aggregate was not recomputed inside the interval.
             let total = guard.tree.total(guard.tree.root());
             assert_eq!(total.known_bytes, Some(0));
             assert!(total.incomplete);
         }
         thread::sleep(FINALIZE_INTERVAL + Duration::from_millis(5));
-        apply_change(
-            &data,
-            generation,
-            sealed_file(u16::from(b'b'), 5),
-            &mut last_finalize,
-            &mut finalize_interval,
-        );
-        let guard = lock_data(&data);
+        post(b'b', 5);
+        linker.link();
+        let guard = read_data(&data);
+        assert_eq!((guard.batches, guard.finalize_count), (2, 1));
+        assert!(guard.finalize_ms >= 0.0 && guard.finalize_ms.is_finite());
         let total = guard.tree.total(guard.tree.root());
         assert_eq!(total.known_bytes, Some(15));
         assert!(!total.incomplete);
@@ -2337,120 +1986,27 @@ mod tests {
     }
 
     #[test]
-    fn apply_change_returns_the_batch_for_recycling() {
-        let generation = ScanId::next();
-        let data = Mutex::new(ScanData::new(generation));
-        let mut last_finalize = Instant::now();
-        let mut finalize_interval = FINALIZE_INTERVAL;
-        let batch = Batch {
-            events: vec![
-                Event::File {
-                    parent: 0,
-                    units: 1,
-                    attributes: 0,
-                    bytes: Some(7),
-                },
-                Event::Seal(0),
-            ],
-            names: vec![u16::from(b'f')],
-        };
-        let events_capacity = batch.events.capacity();
-        let names_capacity = batch.names.capacity();
-        let returned = apply_change(
-            &data,
-            generation,
-            batch,
-            &mut last_finalize,
-            &mut finalize_interval,
-        );
-        let guard = lock_data(&data);
-        assert_eq!(guard.files, 1);
-        assert_eq!(guard.known_bytes, 7);
-        assert_eq!(guard.revision, 1);
-        drop(guard);
-        assert!(returned.events.is_empty());
-        assert!(returned.names.is_empty());
-        assert_eq!(returned.events.capacity(), events_capacity);
-        assert_eq!(returned.names.capacity(), names_capacity);
-    }
+    fn session_records_phase_metrics() {
+        let temp = TempDir::new("phase-metrics");
+        let root = temp.path();
+        fs::create_dir_all(root.join("one").join("two")).unwrap();
+        fs::write(root.join("a.bin"), vec![0_u8; 64]).unwrap();
+        fs::write(root.join("one").join("b.bin"), vec![0_u8; 128]).unwrap();
+        fs::write(root.join("one").join("two").join("c.bin"), vec![0_u8; 256]).unwrap();
 
-    #[test]
-    fn foreign_change_returns_its_batch_cleared() {
-        let current = ScanId::next();
-        let per_generation = ScanId::next();
-        let mut data = ScanData::new(current);
-        let batch = file_batch(u16::from(b'x'), 5);
-        let names_capacity = batch.names.capacity();
-        let (accepted, returned) = data.accept_change(per_generation, batch);
-        assert!(!accepted);
-        assert_eq!(data.revision, 0);
-        assert_eq!(data.files, 0);
-        assert!(returned.events.is_empty());
-        assert!(returned.names.is_empty());
-        assert_eq!(returned.names.capacity(), names_capacity);
-    }
-
-    #[test]
-    fn producer_reuses_batches_returned_to_the_recycle_channel() {
-        let generation = ScanId::next();
-        let (sender, receiver) = channel(generation, 4);
-        let (recycle_sender, recycle_receiver) = bounded::<Batch>(1);
-        let next_key = AtomicUsize::new(1);
-        let cancelled = AtomicBool::new(false);
-        let data = Mutex::new(ScanData::new(generation));
-        let mut last_finalize = Instant::now();
-        let mut finalize_interval = FINALIZE_INTERVAL;
-        let mut producer =
-            Producer::new(sender, &next_key, &cancelled).with_recycle(recycle_receiver);
-        assert!(producer.batch.events.capacity() >= BATCH_EVENTS);
-        assert!(producer.batch.names.capacity() >= BATCH_NAMES_PREALLOCATED);
-
-        // Grow the first batch's name buffer so reuse is observable.
-        let long_name: Vec<u16> = vec![u16::from(b'x'); BATCH_NAMES_PREALLOCATED + 1];
-        producer
-            .file(0, &long_name, 0, Some(1))
-            .expect("file event enqueued");
-        producer.flush().expect("first batch sent");
-        let first = receiver.receiver.try_recv().expect("first batch received");
-        let first_names_capacity = first.names.capacity();
-        assert!(first_names_capacity > BATCH_NAMES_PREALLOCATED);
-        let fresh_names_capacity = producer.batch.names.capacity();
-        assert!(fresh_names_capacity >= BATCH_NAMES_PREALLOCATED);
-
-        let returned = apply_change(
-            &data,
-            generation,
-            first,
-            &mut last_finalize,
-            &mut finalize_interval,
-        );
-        assert!(returned.events.is_empty());
-        assert!(returned.names.is_empty());
-        recycle_sender
-            .send(returned)
-            .expect("recycled batch returned");
-
-        // The next flush sends the fresh batch and reuses the recycled buffers
-        // instead of allocating another pair.
-        producer
-            .file(0, &[u16::from(b'a')], 0, Some(2))
-            .expect("second file event enqueued");
-        producer.flush().expect("second batch sent");
-        assert_eq!(producer.batch.events.len(), 0);
-        assert_eq!(producer.batch.names.len(), 0);
-        assert_eq!(producer.batch.names.capacity(), first_names_capacity);
-        assert_ne!(producer.batch.names.capacity(), fresh_names_capacity);
-        let second = receiver.receiver.try_recv().expect("second batch received");
-        assert_eq!(second.events.len(), 1);
-        assert_eq!(second.names, vec![u16::from(b'a')]);
-
-        producer
-            .file(0, &[u16::from(b'b')], 0, Some(3))
-            .expect("third file event enqueued");
-        producer.flush().expect("third batch sent");
-        let third = receiver.receiver.try_recv().expect("third batch received");
-        assert_eq!(third.events.len(), 1);
-        assert_eq!(third.names, vec![u16::from(b'b')]);
-        assert_eq!(third.names.capacity(), first_names_capacity);
+        let session = ScanSession::start(root.to_path_buf(), 2);
+        session.wait();
+        let arc = session.data();
+        let data = read_data(&arc);
+        assert_eq!(data.phase, ScanPhase::Complete);
+        assert!(data.batches > 0);
+        assert!(data.finalize_count >= 1);
+        assert!(data.apply_ms >= 0.0 && data.apply_ms.is_finite());
+        assert!(data.finalize_ms >= 0.0 && data.finalize_ms.is_finite());
+        assert!(data.drain_ms >= 0.0 && data.drain_ms.is_finite());
+        assert!(data.join_ms >= 0.0 && data.join_ms.is_finite());
+        let elapsed = data.elapsed_ms.expect("elapsed recorded");
+        assert!(data.apply_ms <= elapsed);
+        assert!(data.finalize_ms <= elapsed);
     }
 }

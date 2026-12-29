@@ -166,10 +166,13 @@ Uruchamianie
 - Program nie wymaga instalacji ani uprawnien administratora.
 - Wszystko jest w jednym pliku EXE (statyczne CRT), wiec nie potrzebujesz
   zadnych dodatkowych bibliotek ani pakietu VC++ Redistributable.
-- Program nic nie instaluje i nie zapisuje na dysku zadnych plikow
-  konfiguracyjnych ani danych.
-- Skaner czyta wylacznie metadane systemu plikow (nazwy, logiczne rozmiary);
-  nie otwiera zawartosci plikow i niczego nie modyfikuje.
+- Program nic nie instaluje. Ustawienia, ulubione, historie skanow i migawki
+  zapisuje w folderze %APPDATA%\AnalizatorDysku.
+- Skaner czyta wylacznie metadane systemu plikow (nazwy, rozmiary, daty)
+  i niczego nie modyfikuje.
+- Zawartosc plikow jest czytana tylko w wyszukiwaniu duplikatow, ktore
+  uruchamiasz samodzielnie.
+- Przeniesienie do Kosza wymaga potwierdzenia w osobnym oknie.
 
 Wymagania
 - Windows 11 x64.

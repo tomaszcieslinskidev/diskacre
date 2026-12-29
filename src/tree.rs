@@ -3,10 +3,14 @@
 //! Names are stored as raw UTF-16 code units so that unpaired surrogates are
 //! preserved. Aggregates are computed by [`Tree::finalize`].
 
+use crate::slab::{Slab, Zeroed};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Identifier of a node inside a [`Tree`].
 #[derive(Copy, Clone, Eq, PartialEq, Hash, PartialOrd, Ord, Debug)]
@@ -21,8 +25,95 @@ impl NodeId {
                 .expect("node limit checked by scan reducer"),
         )
     }
-    fn index(self) -> usize {
+    /// Id of an already claimed record.
+    pub(crate) fn at(index: usize) -> Self {
+        Self::new(index)
+    }
+    pub(crate) fn index(self) -> usize {
         self.0.get() as usize - 1
+    }
+}
+
+/// Hashes node ids with one multiplication. Ids are dense and not chosen by an
+/// attacker, so the default hasher would only cost time.
+#[derive(Default)]
+pub(crate) struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u32(u32::from(byte));
+        }
+    }
+    fn write_u32(&mut self, id: u32) {
+        let mixed = (self.0 ^ u64::from(id)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type IdMap<V> = HashMap<NodeId, V, BuildHasherDefault<IdHasher>>;
+
+/// Map keyed by directories, split into parts that grow separately. Growing one
+/// large table would hold up everyone who waits for the tree.
+struct DirMap<V>(Box<[IdMap<V>]>);
+
+impl<V> Default for DirMap<V> {
+    fn default() -> Self {
+        Self((0..Self::PARTS).map(|_| IdMap::default()).collect())
+    }
+}
+
+impl<V> DirMap<V> {
+    const PARTS: usize = 64;
+
+    fn part(id: NodeId) -> usize {
+        // Independent of the bits that `IdHasher` uses within a part.
+        (id.0.get().wrapping_mul(0x9E37_79B1) >> 26) as usize
+    }
+
+    fn get(&self, id: NodeId) -> Option<&V> {
+        self.0[Self::part(id)].get(&id)
+    }
+
+    fn get_mut(&mut self, id: NodeId) -> Option<&mut V> {
+        self.0[Self::part(id)].get_mut(&id)
+    }
+
+    fn get_or_default(&mut self, id: NodeId) -> &mut V
+    where
+        V: Default,
+    {
+        self.0[Self::part(id)].entry(id).or_default()
+    }
+
+    fn insert(&mut self, id: NodeId, value: V) -> Option<V> {
+        self.0[Self::part(id)].insert(id, value)
+    }
+
+    fn remove(&mut self, id: NodeId) -> Option<V> {
+        self.0[Self::part(id)].remove(&id)
+    }
+
+    fn reserve(&mut self, entries: usize) {
+        let share = entries / Self::PARTS;
+        for part in &mut self.0 {
+            // Parts fill up unevenly.
+            part.reserve(share + share / 8 + 8);
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.iter().map(IdMap::capacity).sum()
+    }
+
+    /// Takes all entries of `other`.
+    fn absorb(&mut self, mut other: Self) {
+        for (part, more) in self.0.iter_mut().zip(&mut other.0) {
+            part.extend(more.drain());
+        }
     }
 }
 
@@ -37,157 +128,521 @@ pub struct Aggregate {
     pub overflow: bool,
 }
 
-// Power of two keeps NodeId indexing cheap. Only the small block directory
-// moves when growing past the first block (16 MiB on Windows x64).
-const BLOCK_LEN: usize = 1 << 19;
-
-struct NodeStore {
-    blocks: Vec<Vec<Node>>,
-    len: usize,
+/// Subtree file statistics of a directory computed by [`Tree::finalize`].
+///
+/// Counts cover all descendants of the directory, excluding the directory
+/// itself.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct DirStats {
+    /// Number of file records below the directory.
+    pub files: u64,
+    /// Number of child directories below the directory.
+    pub folders: u64,
+    /// Known-size files with a recorded size of zero.
+    pub empty_files: u64,
+    /// Files with a known recorded size.
+    pub known_files: u64,
+    /// Sum of the recorded sizes of known-size files, counted per record.
+    pub bytes: u128,
+    /// Sum of allocated sizes, counted per record like `bytes`.
+    pub allocated: u64,
+    /// Files whose allocation was not reported by the scanner.
+    pub unallocated: u64,
+    /// Latest file modification time in Unix seconds, zero when unknown.
+    pub newest: u32,
 }
 
-impl NodeStore {
-    fn new(root: Node) -> Self {
-        // Small scans only pay for the records they need. The first block
-        // doubles from one slot until full, subsequent blocks never resize.
-        Self {
-            blocks: vec![vec![root]],
-            len: 1,
+/// Optional per-file facts delivered by the directory or MFT record.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct FileMeta {
+    pub attributes: u32,
+    /// Unix seconds, zero when unknown.
+    pub modified: u32,
+    pub space: Space,
+}
+
+/// Allocated size, or nothing, packed into eight bytes. Millions of these
+/// travel between threads, so the event size matters.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct Space(Option<std::num::NonZeroU64>);
+
+impl Space {
+    pub fn new(bytes: Option<u64>) -> Self {
+        // One above the size leaves zero free to mean unknown.
+        Self(bytes.and_then(|n| std::num::NonZeroU64::new(n.wrapping_add(1))))
+    }
+    pub fn get(self) -> Option<u64> {
+        self.0.map(|n| n.get() - 1)
+    }
+}
+
+/// Converts a FILETIME to Unix seconds. Zero is reserved for unknown times.
+pub(crate) fn unix_seconds(filetime: i64) -> u32 {
+    const EPOCH: i64 = 11_644_473_600;
+    if filetime <= 0 {
+        return 0;
+    }
+    (filetime / 10_000_000 - EPOCH).clamp(1, i64::from(u32::MAX)) as u32
+}
+
+// Allocation is almost always the size rounded up to the cluster. Four flag
+// bits name that unit, so only sparse, compressed or preallocated files need
+// an entry in the side table. A stored value always decodes exactly.
+const ALLOC_SHIFT: u16 = 8;
+const ALLOC_MASK: u16 = 0x0F00;
+/// Nothing allocated although the size is not zero, as in empty sparse files.
+const ALLOC_NONE: u16 = 14;
+const ALLOC_SPECIAL: u16 = 15;
+
+fn alloc_unit(code: u16) -> u64 {
+    if code == 1 { 8 } else { 1 << (code + 7) }
+}
+
+fn alloc_code(bytes: u64, allocated: u64) -> u16 {
+    // The three common cases need no search.
+    if allocated == 0 {
+        return ALLOC_NONE;
+    }
+    if bytes.checked_next_multiple_of(4096) == Some(allocated) {
+        return 5;
+    }
+    // 4 KiB clusters first, then resident data, then the remaining sizes.
+    [5, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13]
+        .into_iter()
+        .find(|&code| bytes.checked_next_multiple_of(alloc_unit(code)) == Some(allocated))
+        .unwrap_or(ALLOC_SPECIAL)
+}
+
+/// Internal accumulator counters. Node counts fit in `u32` because the tree
+/// itself is limited to `u32::MAX` nodes.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+struct Stats {
+    bytes: u128,
+    files: u32,
+    folders: u32,
+    empty_files: u32,
+    known_files: u32,
+    allocated: u64,
+    unallocated: u32,
+    newest: u32,
+}
+
+impl Stats {
+    fn count_file(&mut self, bytes: Option<u64>, modified: u32, allocated: Option<u64>) {
+        self.bytes += u128::from(bytes.unwrap_or(0));
+        self.files += 1;
+        self.empty_files += u32::from(bytes == Some(0));
+        self.known_files += u32::from(bytes.is_some());
+        self.allocated = self.allocated.saturating_add(allocated.unwrap_or(0));
+        self.unallocated += u32::from(allocated.is_none());
+        self.newest = self.newest.max(modified);
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    fn file(bytes: Option<u64>, modified: u32, allocated: Option<u64>) -> Self {
+        let mut stats = Self::default();
+        stats.count_file(bytes, modified, allocated);
+        stats
+    }
+
+    fn add(&mut self, other: Self) {
+        self.bytes += other.bytes;
+        self.files += other.files;
+        self.folders += other.folders;
+        self.empty_files += other.empty_files;
+        self.known_files += other.known_files;
+        self.allocated = self.allocated.saturating_add(other.allocated);
+        self.unallocated += other.unallocated;
+        self.newest = self.newest.max(other.newest);
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    fn public(self) -> DirStats {
+        DirStats {
+            files: u64::from(self.files),
+            folders: u64::from(self.folders),
+            empty_files: u64::from(self.empty_files),
+            known_files: u64::from(self.known_files),
+            bytes: self.bytes,
+            allocated: self.allocated,
+            unallocated: u64::from(self.unallocated),
+            newest: self.newest,
         }
     }
+}
 
-    fn len(&self) -> usize {
-        self.len
-    }
+/// Incremental aggregate and statistics accumulator for one directory.
+///
+/// `bytes_sum`, `overflow_children` and `incomplete_children` always describe
+/// the current totals of all children. `stats` is the subtree statistics
+/// computed by the last [`Tree::finalize`], and `pending` is the statistics
+/// delta not yet added to `stats` nor propagated to the parent.
+#[derive(Copy, Clone, Debug, Default)]
+struct DirAcc {
+    bytes_sum: u128,
+    overflow_children: u32,
+    incomplete_children: u32,
+    stats: Stats,
+    pending: Stats,
+}
 
-    fn capacity(&self) -> usize {
-        (self.blocks.len() - 1) * BLOCK_LEN + self.blocks.last().unwrap().capacity()
-    }
-
-    fn push(&mut self, node: Node) {
-        if self.len.is_multiple_of(BLOCK_LEN) {
-            self.blocks.push(Vec::with_capacity(BLOCK_LEN));
+impl DirAcc {
+    fn add_child(&mut self, child: Aggregate) {
+        if child.overflow || child.known_bytes.is_none() {
+            self.overflow_children = self
+                .overflow_children
+                .checked_add(1)
+                .expect("overflow child count");
+        } else {
+            self.bytes_sum = self
+                .bytes_sum
+                .checked_add(u128::from(child.known_bytes.unwrap_or(0)))
+                .expect("child byte sum");
         }
-        self.blocks.last_mut().unwrap().push(node);
-        self.len += 1;
+        self.incomplete_children = self
+            .incomplete_children
+            .checked_add(u32::from(child.incomplete))
+            .expect("incomplete child count");
+    }
+
+    fn remove_child(&mut self, child: Aggregate) {
+        if child.overflow || child.known_bytes.is_none() {
+            self.overflow_children = self
+                .overflow_children
+                .checked_sub(1)
+                .expect("parent accumulator tracks overflow child");
+        } else {
+            self.bytes_sum = self
+                .bytes_sum
+                .checked_sub(u128::from(child.known_bytes.unwrap_or(0)))
+                .expect("parent accumulator tracks child bytes");
+        }
+        self.incomplete_children = self
+            .incomplete_children
+            .checked_sub(u32::from(child.incomplete))
+            .expect("parent accumulator tracks incomplete child");
+    }
+
+    fn aggregate(&self, sealed: bool, gap: bool) -> Aggregate {
+        let overflow = self.overflow_children > 0 || self.bytes_sum > u64::MAX as u128;
+        let bytes = if overflow { 0 } else { self.bytes_sum as u64 };
+        Aggregate {
+            known_bytes: (!overflow).then_some(bytes),
+            incomplete: !sealed || gap || self.incomplete_children > 0,
+            overflow,
+        }
     }
 }
 
-impl std::ops::Index<usize> for NodeStore {
-    type Output = Node;
-    fn index(&self, index: usize) -> &Node {
-        &self.blocks[index / BLOCK_LEN][index % BLOCK_LEN]
-    }
-}
+const NODE_BITS: u32 = 17;
+const NAME_BITS: u32 = 20;
 
-impl std::ops::IndexMut<usize> for NodeStore {
-    fn index_mut(&mut self, index: usize) -> &mut Node {
-        &mut self.blocks[index / BLOCK_LEN][index % BLOCK_LEN]
-    }
-}
-
-/// Block arena for UTF-16 names. A name never crosses a block boundary, so
-/// `name_start` is a global unit index and every slice lives in one block.
-/// `next` is the global start index where the next non-empty name would go.
-struct NameArena<const BLOCK_BITS: u32> {
-    blocks: Vec<Vec<u16>>,
+/// Next free name unit. A name never crosses a block boundary, so every slice
+/// lives in one block and `name_start` is a global unit index.
+#[derive(Default)]
+struct NameEnd {
     next: usize,
+    used: usize,
 }
 
-impl<const BLOCK_BITS: u32> NameArena<BLOCK_BITS> {
-    const BLOCK_LEN: usize = 1 << BLOCK_BITS;
-    const BLOCK_MASK: usize = Self::BLOCK_LEN - 1;
+impl NameEnd {
+    /// Reserves consecutive units, skipping the rest of a block that is too
+    /// short. Returns `None` when 32-bit offsets run out.
+    fn claim(&mut self, units: usize, block: usize) -> Option<usize> {
+        assert!(units <= block, "names exceed the arena block size");
+        let offset = self.next % block;
+        let start = if offset + units > block {
+            self.next - offset + block
+        } else {
+            self.next
+        };
+        let end = start.checked_add(units)?;
+        if end > u32::MAX as usize {
+            return None;
+        }
+        if units > 0 {
+            self.next = end;
+            self.used += units;
+        }
+        Some(start)
+    }
+}
 
+#[derive(Default)]
+struct End {
+    nodes: usize,
+    names: NameEnd,
+}
+
+/// Records and names shared by a tree and the threads that scan for it.
+///
+/// A thread claims a range under a short lock and then writes it without any
+/// lock. Nothing else touches those slots until the finished group is handed
+/// to [`Tree::commit`]. From then on only the owning tree uses the records, and
+/// names never change again.
+pub(crate) struct Arena {
+    nodes: Slab<Node, NODE_BITS>,
+    names: Slab<u16, NAME_BITS>,
+    end: Mutex<End>,
+    len: AtomicUsize,
+}
+
+impl Arena {
     fn new() -> Self {
         Self {
-            blocks: Vec::new(),
-            next: 0,
+            nodes: Slab::new(u32::MAX as usize),
+            names: Slab::new(u32::MAX as usize),
+            end: Mutex::default(),
+            len: AtomicUsize::new(0),
         }
     }
 
-    /// Stores `name` and returns its global start unit index.
-    ///
-    /// When the current block lacks room, the remainder of the block is left
-    /// unused and the name starts at offset 0 of a new block. Empty names do
-    /// not allocate and are always returned as `&[]` by [`Self::get`].
-    fn push(&mut self, name: &[u16]) -> u32 {
-        assert!(
-            name.len() <= Self::BLOCK_LEN,
-            "name exceeds name arena block size"
-        );
-        let mut block_index = self.next >> BLOCK_BITS;
-        let mut offset = self.next & Self::BLOCK_MASK;
-        if offset + name.len() > Self::BLOCK_LEN {
-            block_index = self.blocks.len();
-            offset = 0;
-        }
-        let start = block_index
-            .checked_mul(Self::BLOCK_LEN)
-            .and_then(|base| base.checked_add(offset))
-            .expect("name arena exceeds addressable range");
-        let end = start
-            .checked_add(name.len())
-            .expect("name arena exceeds addressable range");
-        assert!(
-            end <= u32::MAX as usize,
-            "name arena exceeds u32::MAX units"
-        );
-        if !name.is_empty() {
-            while self.blocks.len() <= block_index {
-                // Small scans only grow the first block gradually; later
-                // blocks are preallocated for their full size.
-                let block = if self.blocks.is_empty() {
-                    Vec::new()
-                } else {
-                    Vec::with_capacity(Self::BLOCK_LEN)
-                };
-                self.blocks.push(block);
-            }
-            self.blocks[block_index].extend_from_slice(name);
-            self.next = end;
-        }
-        start as u32
+    fn end(&self) -> std::sync::MutexGuard<'_, End> {
+        self.end.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn get(&self, start: u32, len: u16) -> &[u16] {
-        let len = usize::from(len);
+    /// Text of a stored name. It needs no lock on the tree, because names never
+    /// change once they are written.
+    pub(crate) fn text(&self, name: NameRef) -> &[u16] {
+        let len = usize::from(name.len);
         if len == 0 {
             return &[];
         }
-        let start = start as usize;
-        let block = start >> BLOCK_BITS;
-        let offset = start & Self::BLOCK_MASK;
-        debug_assert!(offset + len <= Self::BLOCK_LEN);
-        &self.blocks[block][offset..offset + len]
+        let start = name.start as usize;
+        assert!(start % Slab::<u16, NAME_BITS>::BLOCK + len <= Slab::<u16, NAME_BITS>::BLOCK);
+        // SAFETY: the range lies in one provided block. The record that led
+        // here was committed after its name had been written.
+        unsafe { std::slice::from_raw_parts(self.names.at(start), len) }
     }
 
-    fn used_units(&self) -> usize {
-        self.blocks.iter().map(Vec::len).sum()
-    }
-
-    fn capacity_units(&self) -> usize {
-        self.blocks.iter().map(Vec::capacity).sum()
+    /// Reserves consecutive records and name units for one group of siblings.
+    /// Returns `None` when the 32-bit ids or name offsets run out.
+    pub(crate) fn claim(&self, count: usize, units: usize) -> Option<Claim<'_>> {
+        let mut end = self.end();
+        let first = end.nodes;
+        let last = first.checked_add(count)?;
+        if last > u32::MAX as usize {
+            return None;
+        }
+        let names = end.names.claim(units, Slab::<u16, NAME_BITS>::BLOCK)?;
+        self.nodes.provide(first..last);
+        self.names.provide(names..names + units);
+        end.nodes = last;
+        self.len.store(last, Ordering::Release);
+        Some(Claim {
+            arena: self,
+            first,
+            count,
+            names,
+            units,
+        })
     }
 }
 
-const NAME_BLOCK_BITS: u32 = 22;
+/// Position of a stored name, valid for the arena of its tree.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NameRef {
+    start: u32,
+    len: u16,
+}
+
+/// An entry to be stored in a claimed slot.
+pub(crate) struct Found<'a> {
+    pub name: &'a [u16],
+    pub folder: bool,
+    /// `None` for folders and files of unknown size.
+    pub bytes: Option<u64>,
+    pub meta: FileMeta,
+}
+
+/// Slots reserved by [`Arena::claim`]. Dropping it unused leaves blank records
+/// that nothing can reach.
+pub(crate) struct Claim<'a> {
+    arena: &'a Arena,
+    first: usize,
+    count: usize,
+    names: usize,
+    units: usize,
+}
+
+impl Claim<'_> {
+    /// Id that entry number `index` will receive.
+    pub(crate) fn id(&self, index: usize) -> NodeId {
+        NodeId::new(self.first + index)
+    }
+
+    /// Writes the entries as linked siblings. `special` collects allocations
+    /// that do not follow from the size.
+    pub(crate) fn fill<'n>(
+        self,
+        parent: NodeId,
+        entries: impl Iterator<Item = Found<'n>>,
+        special: &mut Vec<(NodeId, u64)>,
+    ) -> Siblings {
+        let mut stats = Stats::default();
+        let mut incomplete = 0;
+        let mut written = 0;
+        let mut name_start = self.names;
+        let name_end = self.names + self.units;
+        for entry in entries {
+            let len = entry.name.len();
+            assert!(
+                written < self.count && len <= name_end - name_start,
+                "group larger than its claim"
+            );
+            if len > 0 {
+                // SAFETY: the claimed units form one exclusive range inside a
+                // single block and the check above keeps the copy within it.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        entry.name.as_ptr(),
+                        self.arena.names.at(name_start),
+                        len,
+                    );
+                }
+            }
+            let id = self.id(written);
+            written += 1;
+            let mut flags = DIR | INCOMPLETE;
+            if entry.folder {
+                stats.folders += 1;
+                incomplete += 1;
+            } else {
+                let allocated = entry.meta.space.get().filter(|_| entry.bytes.is_some());
+                stats.count_file(entry.bytes, entry.meta.modified, allocated);
+                flags = SEALED;
+                match (entry.bytes, allocated) {
+                    (None, _) => {
+                        flags |= UNKNOWN | INCOMPLETE;
+                        incomplete += 1;
+                    }
+                    (Some(_), None) => {}
+                    (Some(bytes), Some(allocated)) => {
+                        let code = alloc_code(bytes, allocated);
+                        if code == ALLOC_SPECIAL {
+                            special.push((id, allocated));
+                        }
+                        flags |= code << ALLOC_SHIFT;
+                    }
+                }
+            }
+            let node = Node {
+                parent: Some(parent),
+                link: if entry.folder { 0 } else { entry.meta.modified },
+                next_sibling: (written < self.count).then(|| self.id(written)),
+                name_start: name_start as u32,
+                name_len: u16::try_from(len).expect("Windows component length"),
+                flags,
+                bytes: entry.bytes.unwrap_or(0),
+                attributes: entry.meta.attributes,
+            };
+            name_start += len;
+            // SAFETY: the slot was provided with the claim, which is its only
+            // user, and records need no drop.
+            unsafe { self.arena.nodes.at(id.index()).write(node) };
+        }
+        assert_eq!(written, self.count, "group smaller than its claim");
+        Siblings {
+            parent,
+            span: (written > 0).then(|| (self.id(0), self.id(written - 1))),
+            previous: None,
+            stats,
+            incomplete,
+            sealed: false,
+            gap: false,
+        }
+    }
+}
+
+/// A finished group of siblings waiting to be linked by [`Tree::commit`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Siblings {
+    parent: NodeId,
+    span: Option<(NodeId, NodeId)>,
+    /// Last child of the same directory committed earlier.
+    pub previous: Option<NodeId>,
+    stats: Stats,
+    incomplete: u32,
+    /// The directory was read to the end.
+    pub sealed: bool,
+    /// Part of the directory could not be read.
+    pub gap: bool,
+}
+
+impl Siblings {
+    /// A change of state of `parent` without new entries.
+    pub(crate) fn none(parent: NodeId) -> Self {
+        Self {
+            parent,
+            span: None,
+            previous: None,
+            stats: Stats::default(),
+            incomplete: 0,
+            sealed: false,
+            gap: false,
+        }
+    }
+
+    pub(crate) fn last(&self) -> Option<NodeId> {
+        self.span.map(|(_, last)| last)
+    }
+
+    /// Files, folders and known bytes of the group.
+    pub(crate) fn counts(&self) -> (u32, u32, u128) {
+        (self.stats.files, self.stats.folders, self.stats.bytes)
+    }
+}
+
+/// Records of one tree. Indexing needs the tree, so exclusive access to the
+/// tree is exclusive access to its committed records.
+struct Nodes(Arc<Arena>);
+
+impl std::ops::Index<usize> for Nodes {
+    type Output = Node;
+    #[inline]
+    fn index(&self, index: usize) -> &Node {
+        // SAFETY: every provided slot holds a valid record, at least a blank
+        // one. Ids reach a tree only through `commit`, after their writer is
+        // done, and only `&mut self` changes them later.
+        unsafe { &*self.0.nodes.at(index) }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Nodes {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Node {
+        // SAFETY: as above, with exclusive access through `&mut self`.
+        unsafe { &mut *self.0.nodes.at(index) }
+    }
+}
 
 /// A tree of directories and files with stable numeric node IDs.
 pub struct Tree {
-    nodes: NodeStore,
-    names: NameArena<NAME_BLOCK_BITS>,
-    // Last child of each directory that has children. Directories are rare
-    // compared with files, so this side table is small.
-    child_tails: HashMap<NodeId, NodeId>,
+    nodes: Nodes,
+    root: NodeId,
+    // Last child of directories filled one entry at a time. Scan workers track
+    // the tail themselves, so a missing entry means walking the siblings.
+    child_tails: DirMap<NodeId>,
     // One-entry cache of the parent whose children are currently appended.
     cached_parent: Option<NodeId>,
     cached_tail: Option<NodeId>,
     dirty: Vec<NodeId>,
+    // Incremental accumulators keyed by directory node.
+    dir_acc: DirMap<DirAcc>,
+    // One-entry cache of the directory accumulator currently being updated.
+    // While set, `dir_acc` may hold a stale copy for `acc_parent`.
+    acc_parent: Option<NodeId>,
+    acc_cached: DirAcc,
+    // Allocations that do not follow from the logical size.
+    // Ids only grow, so appending keeps the entries sorted for lookups.
+    special_alloc: Vec<(NodeId, u64)>,
 }
 
 struct Node {
     parent: Option<NodeId>,
-    first_child: Option<NodeId>,
+    // First child of a directory, modification time of a file.
+    link: u32,
     next_sibling: Option<NodeId>,
     name_start: u32,
     name_len: u16,
@@ -205,6 +660,13 @@ const GAP: u16 = 32;
 const DIRTY: u16 = 64;
 
 impl Node {
+    fn first_child(&self) -> Option<NodeId> {
+        if self.has(DIR) {
+            std::num::NonZeroU32::new(self.link).map(NodeId)
+        } else {
+            None
+        }
+    }
     fn has(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
@@ -217,13 +679,41 @@ impl Node {
     }
 }
 const _: () = assert!(size_of::<Node>() == 32);
+// SAFETY: zeroed ids are `None`, everything else is a plain integer.
+unsafe impl Zeroed for Node {}
+
+/// Whether pushing a component after `buffer` needs a `\` separator.
+/// Mirrors the `PathBuf::push` behaviour for already-simple components.
+pub(crate) fn needs_separator(buffer: &[u16]) -> bool {
+    let Some(&last) = buffer.last() else {
+        return false;
+    };
+    if last == u16::from(b'\\') || last == u16::from(b'/') {
+        return false;
+    }
+    // A bare drive prefix such as `C:` is relative to that drive, so the
+    // next component follows it directly.
+    if buffer.len() == 2
+        && buffer[1] == u16::from(b':')
+        && u8::try_from(buffer[0]).is_ok_and(|byte| byte.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    true
+}
 
 impl Tree {
     /// Creates a tree containing only an unsealed root directory with an empty name.
     pub fn new() -> Self {
-        let root = Node {
+        Self::in_arena(Arc::new(Arena::new()))
+    }
+
+    fn in_arena(arena: Arc<Arena>) -> Self {
+        let claim = arena.claim(1, 0).expect("node limit checked by the caller");
+        let root = claim.id(0);
+        let node = Node {
             parent: None,
-            first_child: None,
+            link: 0,
             next_sibling: None,
             name_start: 0,
             name_len: 0,
@@ -231,32 +721,61 @@ impl Tree {
             bytes: 0,
             attributes: 0,
         };
+        // SAFETY: the slot belongs to the claim above.
+        unsafe { arena.nodes.at(root.index()).write(node) };
         Self {
-            nodes: NodeStore::new(root),
-            names: NameArena::new(),
-            child_tails: HashMap::new(),
+            nodes: Nodes(arena),
+            root,
+            child_tails: DirMap::default(),
             cached_parent: None,
             cached_tail: None,
             dirty: Vec::new(),
+            dir_acc: DirMap::default(),
+            acc_parent: None,
+            acc_cached: DirAcc::default(),
+            special_alloc: Vec::new(),
         }
+    }
+
+    /// Starts a separate tree whose records live next to the records of this
+    /// one, so that [`Tree::graft`] can adopt it without copying. Returns
+    /// `None` when no ids are left.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn fork(&self) -> Option<Self> {
+        (!self.full()).then(|| Self::in_arena(Arc::clone(&self.nodes.0)))
+    }
+
+    /// Storage for threads that scan into this tree.
+    pub(crate) fn arena(&self) -> Arc<Arena> {
+        Arc::clone(&self.nodes.0)
+    }
+
+    /// Prepares the per-directory tables for a scan of known size.
+    pub(crate) fn reserve_dirs(&mut self, dirs: usize) {
+        self.child_tails.reserve(dirs);
+        self.dir_acc.reserve(dirs);
+        self.dirty.reserve(dirs);
     }
 
     /// Returns the identifier of the root directory.
     pub fn root(&self) -> NodeId {
-        NodeId::new(0)
+        self.root
     }
 
-    /// Returns the number of nodes in the tree, including the root.
+    /// Returns the number of records in the arena, including the root and
+    /// records that a refresh or removal has unlinked.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.nodes.0.len.load(Ordering::Acquire)
     }
 
     pub(crate) fn buffer_bytes(&self) -> (usize, usize, usize, usize) {
+        let arena = &self.nodes.0;
+        let names = arena.end().names.used;
         (
-            self.nodes.len() * size_of::<Node>(),
-            self.nodes.capacity() * size_of::<Node>(),
-            self.names.used_units() * size_of::<u16>(),
-            self.names.capacity_units() * size_of::<u16>(),
+            self.len() * size_of::<Node>(),
+            arena.nodes.capacity() * size_of::<Node>(),
+            names * size_of::<u16>(),
+            arena.names.capacity() * size_of::<u16>(),
         )
     }
 
@@ -277,7 +796,7 @@ impl Tree {
 
     /// Returns whether `id` refers to a node of this tree.
     pub fn contains(&self, id: NodeId) -> bool {
-        id.index() < self.nodes.len()
+        id.index() < self.len()
     }
 
     pub(crate) fn full(&self) -> bool {
@@ -286,15 +805,27 @@ impl Tree {
 
     /// Adds an unsealed directory under `parent` and returns its identifier.
     pub fn add_dir(&mut self, parent: NodeId, name: &[u16]) -> NodeId {
-        self.add_node(parent, name, true, None)
+        self.add_node(parent, name, true, None, FileMeta::default())
     }
 
     /// Adds a file record under `parent` and returns its identifier.
     ///
     /// `None` means the size is unknown. Every call creates a separate record,
     /// including when it represents another hardlink to the same data.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn add_file(&mut self, parent: NodeId, name: &[u16], bytes: Option<u64>) -> NodeId {
-        self.add_node(parent, name, false, bytes)
+        self.add_node(parent, name, false, bytes, FileMeta::default())
+    }
+
+    /// Adds a file record together with its attributes, time and allocation.
+    pub(crate) fn add_file_with(
+        &mut self,
+        parent: NodeId,
+        name: &[u16],
+        bytes: Option<u64>,
+        meta: FileMeta,
+    ) -> NodeId {
+        self.add_node(parent, name, false, bytes, meta)
     }
 
     /// Marks a directory's enumeration as complete.
@@ -311,11 +842,27 @@ impl Tree {
 
     /// Records missing or unreadable data at `id`, independently of sealing.
     pub fn mark_gap(&mut self, id: NodeId) {
-        let node = &mut self.nodes[id.index()];
-        node.flags |= GAP | INCOMPLETE;
-        if node.has(DIR) {
+        let (is_dir, parent, was_incomplete) = {
+            let node = &mut self.nodes[id.index()];
+            let was_incomplete = node.has(INCOMPLETE);
+            node.flags |= GAP | INCOMPLETE;
+            (node.has(DIR), node.parent, was_incomplete)
+        };
+        // The node's visible incomplete flag changes immediately, so keep the
+        // parent accumulator in sync for both files and directories. `finalize`
+        // relies on that accumulator matching the node's stored aggregate.
+        if let Some(parent) = parent
+            && !was_incomplete
+        {
+            let acc = self.acc_mut(parent);
+            acc.incomplete_children = acc
+                .incomplete_children
+                .checked_add(1)
+                .expect("incomplete child count");
+        }
+        if is_dir {
             self.invalidate(id);
-        } else if let Some(parent) = node.parent {
+        } else if let Some(parent) = parent {
             self.invalidate(parent);
         }
     }
@@ -335,49 +882,97 @@ impl Tree {
 
     pub(crate) fn pending_bytes(&self) -> usize {
         self.dirty.capacity() * size_of::<NodeId>()
+            + self.special_alloc.capacity() * size_of::<(NodeId, u64)>()
+            + self.dir_acc.capacity() * size_of::<(NodeId, DirAcc)>()
+    }
+
+    /// Returns the accumulator of `id`, loading and flushing the one-entry cache.
+    fn acc_mut(&mut self, id: NodeId) -> &mut DirAcc {
+        if self.acc_parent != Some(id) {
+            self.flush_acc();
+            self.acc_parent = Some(id);
+            self.acc_cached = self.dir_acc.get(id).copied().unwrap_or_default();
+        }
+        &mut self.acc_cached
+    }
+
+    fn flush_acc(&mut self) {
+        if let Some(id) = self.acc_parent.take() {
+            self.dir_acc.insert(id, self.acc_cached);
+        }
     }
 
     /// Parent IDs precede all descendants. Revisit only changed branches,
     /// processing each affected directory once, after its changed children.
+    ///
+    /// Each directory is recomputed from its incremental accumulator instead
+    /// of iterating all children again.
     pub fn finalize(&mut self) {
+        self.flush_acc();
         self.dirty.sort_unstable();
         while let Some(id) = self.dirty.pop() {
             let index = id.index();
-            let node = &self.nodes[index];
-            let mut known_bytes = Some(0u64);
-            let mut incomplete = !node.has(SEALED) || node.has(GAP);
-            let mut overflow = false;
-            {
-                let mut child = node.first_child;
-                while let Some(child_id) = child {
-                    let child_node = &self.nodes[child_id.index()];
-                    let child_total = self.total(child_id);
-                    incomplete |= child_total.incomplete;
-
-                    if child_total.overflow || child_total.known_bytes.is_none() {
-                        known_bytes = None;
-                        overflow = true;
-                    } else if !overflow {
-                        let child_bytes = child_total.known_bytes.unwrap_or(0);
-                        match known_bytes.and_then(|acc| acc.checked_add(child_bytes)) {
-                            Some(sum) => known_bytes = Some(sum),
-                            None => {
-                                known_bytes = None;
-                                overflow = true;
-                            }
-                        }
+            let (parent, sealed, gap, old_aggregate) = {
+                let node = &self.nodes[index];
+                (
+                    node.parent,
+                    node.has(SEALED),
+                    node.has(GAP),
+                    Aggregate {
+                        known_bytes: (!node.has(OVERFLOW)).then_some(node.bytes),
+                        incomplete: node.has(INCOMPLETE),
+                        overflow: node.has(OVERFLOW),
+                    },
+                )
+            };
+            let (new_aggregate, pending) = match self.dir_acc.get_mut(id) {
+                Some(acc) => {
+                    let pending = acc.pending;
+                    if pending != Stats::default() {
+                        acc.stats.add(pending);
+                        acc.pending = Stats::default();
                     }
+                    (acc.aggregate(sealed, gap), pending)
+                }
+                // Leaf directories without children do not need an entry just
+                // to be finalized.
+                None => (DirAcc::default().aggregate(sealed, gap), Stats::default()),
+            };
 
-                    child = child_node.next_sibling;
+            if let Some(parent) = parent
+                && (old_aggregate != new_aggregate || pending != Stats::default())
+            {
+                let parent_acc = self.dir_acc.get_or_default(parent);
+                if old_aggregate != new_aggregate {
+                    parent_acc.remove_child(old_aggregate);
+                    parent_acc.add_child(new_aggregate);
+                }
+                if pending != Stats::default() {
+                    parent_acc.pending.add(pending);
                 }
             }
 
             let node = &mut self.nodes[index];
             node.flags &= !DIRTY;
-            node.bytes = known_bytes.unwrap_or(0);
-            node.set(INCOMPLETE, incomplete);
-            node.set(OVERFLOW, overflow);
+            node.bytes = new_aggregate.known_bytes.unwrap_or(0);
+            node.set(INCOMPLETE, new_aggregate.incomplete);
+            node.set(OVERFLOW, new_aggregate.overflow);
         }
+    }
+
+    /// Returns the subtree statistics last computed by [`Tree::finalize`] for
+    /// a directory, or `None` for files and unknown ids.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn dir_stats(&self, id: NodeId) -> Option<DirStats> {
+        if !self.contains(id) || !self.is_dir(id) {
+            return None;
+        }
+        let acc = if self.acc_parent == Some(id) {
+            Some(self.acc_cached)
+        } else {
+            self.dir_acc.get(id).copied()
+        };
+        Some(acc.map_or_else(DirStats::default, |acc| acc.stats.public()))
     }
 
     /// Returns the aggregate last computed by [`Tree::finalize`].
@@ -394,6 +989,28 @@ impl Tree {
         self.nodes[id.index()].attributes = attributes;
     }
 
+    /// Last modification of a file in Unix seconds, if the scanner knew it.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn modified(&self, id: NodeId) -> Option<u32> {
+        let node = &self.nodes[id.index()];
+        (!node.has(DIR) && node.link != 0).then_some(node.link)
+    }
+
+    /// Space allocated for a file on disk, if the scanner reported it.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn allocated(&self, id: NodeId) -> Option<u64> {
+        let node = &self.nodes[id.index()];
+        match (node.flags & ALLOC_MASK) >> ALLOC_SHIFT {
+            0 => None,
+            ALLOC_NONE => Some(0),
+            ALLOC_SPECIAL => {
+                let at = self.special_alloc.binary_search_by_key(&id, |e| e.0).ok()?;
+                Some(self.special_alloc[at].1)
+            }
+            code => node.bytes.checked_next_multiple_of(alloc_unit(code)),
+        }
+    }
+
     #[cfg(feature = "gui")]
     pub(crate) fn attributes(&self, id: NodeId) -> u32 {
         self.nodes[id.index()].attributes
@@ -401,8 +1018,15 @@ impl Tree {
 
     /// Returns the raw UTF-16 name of a node. The root name is empty.
     pub fn name(&self, id: NodeId) -> &[u16] {
+        self.nodes.0.text(self.name_ref(id))
+    }
+
+    pub(crate) fn name_ref(&self, id: NodeId) -> NameRef {
         let node = &self.nodes[id.index()];
-        self.names.get(node.name_start, node.name_len)
+        NameRef {
+            start: node.name_start,
+            len: node.name_len,
+        }
     }
 
     /// Returns whether `id` is a directory.
@@ -418,9 +1042,13 @@ impl Tree {
         (!node.has(DIR) && !node.has(UNKNOWN)).then_some(node.bytes)
     }
 
+    pub(crate) fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id.index()].next_sibling
+    }
+
     /// Iterates over the immediate children of `id` in insertion order.
     pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        std::iter::successors(self.nodes[id.index()].first_child, |child| {
+        std::iter::successors(self.nodes[id.index()].first_child(), |child| {
             self.nodes[child.index()].next_sibling
         })
     }
@@ -429,23 +1057,45 @@ impl Tree {
     /// to `root`. Names are converted from UTF-16 without loss.
     pub fn path(&self, id: NodeId, root: &Path) -> PathBuf {
         let mut segments = Vec::new();
+        let mut total_units = 0usize;
+        let mut simple_segments = true;
         let mut current = id;
         while let Some(parent) = self.nodes[current.index()].parent {
-            segments.push(self.name(current));
+            let name = self.name(current);
+            total_units += name.len();
+            simple_segments &= !name.iter().any(|&unit| {
+                unit == u16::from(b'\\') || unit == u16::from(b'/') || unit == u16::from(b':')
+            });
+            segments.push(name);
             current = parent;
         }
-
-        let mut path = root.to_path_buf();
-        for segment in segments.into_iter().rev() {
-            path.push(OsString::from_wide(segment));
+        if !simple_segments {
+            // Unusual names (separators or drive prefixes) are rare and keep
+            // the exact `PathBuf::push` semantics.
+            let mut path = root.to_path_buf();
+            for segment in segments.into_iter().rev() {
+                path.push(OsString::from_wide(segment));
+            }
+            return path;
         }
-        path
+
+        let root_units = root.as_os_str().encode_wide().count();
+        let mut buffer = Vec::with_capacity(root_units + total_units + segments.len());
+        buffer.extend(root.as_os_str().encode_wide());
+        for segment in segments.into_iter().rev() {
+            if needs_separator(&buffer) {
+                buffer.push(u16::from(b'\\'));
+            }
+            buffer.extend_from_slice(segment);
+        }
+        PathBuf::from(OsString::from_wide(&buffer))
     }
 
     // Continue an iterative subtree walk across short read locks.
     #[cfg(feature = "gui")]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next_in(&self, root: NodeId, mut id: NodeId) -> Option<NodeId> {
-        if let Some(first) = self.nodes[id.index()].first_child {
+        if let Some(first) = self.nodes[id.index()].first_child() {
             return Some(first);
         }
         while id != root {
@@ -457,38 +1107,233 @@ impl Tree {
         None
     }
 
-    fn add_node(
+    /// Appends a consecutive group of files in record order.
+    pub(crate) fn add_mft_files<'a>(
         &mut self,
         parent: NodeId,
-        name: &[u16],
-        is_dir: bool,
-        bytes: Option<u64>,
-    ) -> NodeId {
-        assert!(
-            self.nodes[parent.index()].has(DIR),
-            "parent must be a directory"
-        );
+        files: impl ExactSizeIterator<Item = (&'a [u16], u64, FileMeta)> + Clone,
+    ) {
+        // Bounded chunks keep the names of a group inside one block.
+        const CHUNK: usize = 1024;
+        let mut rest = files;
+        while rest.len() > 0 {
+            let count = rest.len().min(CHUNK);
+            let units = rest.clone().take(count).map(|(name, ..)| name.len()).sum();
+            let claim = self.nodes.0.claim(count, units);
+            let entries = rest.by_ref().take(count).map(|(name, bytes, meta)| Found {
+                name,
+                folder: false,
+                bytes: Some(bytes),
+                meta,
+            });
+            let mut group = claim.expect("node limit checked by the caller").fill(
+                parent,
+                entries,
+                &mut self.special_alloc,
+            );
+            self.append(&mut group);
+        }
+    }
 
-        let id = NodeId::new(self.nodes.len());
-        let name_len = u16::try_from(name.len()).expect("Windows component length");
-        let name_start = self.names.push(name);
-        self.nodes.push(Node {
-            parent: Some(parent),
-            first_child: None,
-            next_sibling: None,
-            name_start,
-            name_len,
-            flags: if is_dir {
-                DIR | INCOMPLETE
-            } else if bytes.is_none() {
-                SEALED | UNKNOWN | INCOMPLETE
-            } else {
-                SEALED
-            },
-            bytes: bytes.unwrap_or(0),
-            attributes: 0,
-        });
+    /// Links a group written by a scan worker. The worker names the previous
+    /// sibling, because it alone enumerates the directory.
+    pub(crate) fn commit(&mut self, group: Siblings) {
+        let parent = group.parent;
+        if let Some((first, _)) = group.span {
+            if self.cached_parent == Some(parent) {
+                self.cached_parent = None;
+            }
+            self.child_tails.remove(parent);
+            match group.previous {
+                Some(last) => self.nodes[last.index()].next_sibling = Some(first),
+                None => self.nodes[parent.index()].link = first.0.get(),
+            }
+            self.count_group(&group);
+        }
+        let node = &mut self.nodes[parent.index()];
+        if group.sealed {
+            node.flags |= SEALED;
+        }
+        self.invalidate(parent);
+        if group.gap {
+            self.mark_gap(parent);
+        }
+    }
 
+    /// Adds allocations collected by a scan worker. Groups arrive almost in id
+    /// order, so usually this only appends.
+    pub(crate) fn commit_special(&mut self, mut found: Vec<(NodeId, u64)>) {
+        found.sort_by_key(|entry| entry.0);
+        let Some(first) = found.first() else {
+            return;
+        };
+        let at = self
+            .special_alloc
+            .partition_point(|entry| entry.0 < first.0);
+        let ordered = at == self.special_alloc.len();
+        self.special_alloc.append(&mut found);
+        if !ordered {
+            self.special_alloc[at..].sort_by_key(|entry| entry.0);
+        }
+    }
+
+    fn count_group(&mut self, group: &Siblings) {
+        let acc = self.acc_mut(group.parent);
+        acc.bytes_sum = acc
+            .bytes_sum
+            .checked_add(group.stats.bytes)
+            .expect("child byte sum");
+        acc.incomplete_children = acc
+            .incomplete_children
+            .checked_add(group.incomplete)
+            .expect("incomplete child count");
+        acc.pending.add(group.stats);
+    }
+
+    /// Links a group after the current last child of its directory.
+    fn append(&mut self, group: &mut Siblings) {
+        let Some((first, last)) = group.span else {
+            return;
+        };
+        self.link_span(group.parent, first, last);
+        self.count_group(group);
+        self.invalidate(group.parent);
+    }
+
+    /// Whether `id` can still be reached from the root.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn attached(&self, mut id: NodeId) -> bool {
+        if !self.contains(id) {
+            return false;
+        }
+        while let Some(parent) = self.nodes[id.index()].parent {
+            id = parent;
+        }
+        id == self.root()
+    }
+
+    /// Writes the pending one-entry caches back so links can be edited.
+    fn settle(&mut self) {
+        self.finalize();
+        if let (Some(parent), Some(tail)) = (self.cached_parent.take(), self.cached_tail.take()) {
+            self.child_tails.insert(parent, tail);
+        }
+    }
+
+    /// Recomputes `id` and its ancestors from their immediate children.
+    /// Needed after removals, because the running totals only ever grow.
+    fn rebuild_upwards(&mut self, id: NodeId) {
+        let mut current = Some(id);
+        while let Some(dir) = current {
+            let mut acc = DirAcc::default();
+            let mut child = self.nodes[dir.index()].first_child();
+            while let Some(id) = child {
+                acc.add_child(self.total(id));
+                if self.is_dir(id) {
+                    acc.stats.folders += 1;
+                    if let Some(below) = self.dir_acc.get(id) {
+                        acc.stats.add(below.stats);
+                    }
+                } else {
+                    acc.stats.add(Stats::file(
+                        self.file_bytes(id),
+                        self.modified(id).unwrap_or(0),
+                        self.allocated(id),
+                    ));
+                }
+                child = self.nodes[id.index()].next_sibling;
+            }
+            let node = &mut self.nodes[dir.index()];
+            let total = acc.aggregate(node.has(SEALED), node.has(GAP));
+            node.bytes = total.known_bytes.unwrap_or(0);
+            node.set(INCOMPLETE, total.incomplete);
+            node.set(OVERFLOW, total.overflow);
+            current = node.parent;
+            self.dir_acc.insert(dir, acc);
+        }
+    }
+
+    /// Unlinks entries that no longer exist on disk. Their records stay in the
+    /// arena, unreachable, until the next scan, so all other ids stay valid.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn detach(&mut self, ids: &[NodeId]) {
+        self.settle();
+        let mut groups: HashMap<NodeId, std::collections::HashSet<NodeId>> = HashMap::new();
+        for &id in ids {
+            if self.attached(id)
+                && let Some(parent) = self.nodes[id.index()].parent
+            {
+                groups.entry(parent).or_default().insert(id);
+            }
+        }
+        for (parent, gone) in groups {
+            let mut previous: Option<NodeId> = None;
+            let mut child = self.nodes[parent.index()].first_child();
+            while let Some(id) = child {
+                child = self.nodes[id.index()].next_sibling;
+                if gone.contains(&id) {
+                    match previous {
+                        Some(last) => self.nodes[last.index()].next_sibling = child,
+                        None => self.nodes[parent.index()].link = child.map_or(0, |c| c.0.get()),
+                    }
+                    let node = &mut self.nodes[id.index()];
+                    node.parent = None;
+                    node.next_sibling = None;
+                } else {
+                    previous = Some(id);
+                }
+            }
+            match previous {
+                Some(last) => self.child_tails.insert(parent, last),
+                None => self.child_tails.remove(parent),
+            };
+            self.rebuild_upwards(parent);
+        }
+    }
+
+    /// Replaces everything below the directory `target` with the contents of
+    /// `fresh`, a finished [`Tree::fork`] of this tree. Ids of `fresh` stay
+    /// valid, except that its root becomes `target`.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn graft(&mut self, target: NodeId, mut fresh: Tree) -> bool {
+        if !self.attached(target)
+            || !self.is_dir(target)
+            || !Arc::ptr_eq(&self.nodes.0, &fresh.nodes.0)
+        {
+            return false;
+        }
+        self.settle();
+        fresh.settle();
+        let mut child = self.nodes[target.index()].first_child();
+        while let Some(id) = child {
+            let node = &mut self.nodes[id.index()];
+            child = node.next_sibling.take();
+            node.parent = None;
+        }
+        self.child_tails.remove(target);
+        let source = &fresh.nodes[fresh.root.index()];
+        let (link, sealed, gap) = (source.link, source.has(SEALED), source.has(GAP));
+        let mut child = source.first_child();
+        while let Some(id) = child {
+            let node = &mut fresh.nodes[id.index()];
+            node.parent = Some(target);
+            child = node.next_sibling;
+        }
+        let node = &mut self.nodes[target.index()];
+        node.link = link;
+        node.set(SEALED, sealed);
+        node.set(GAP, gap);
+        fresh.child_tails.remove(fresh.root);
+        self.child_tails
+            .absorb(std::mem::take(&mut fresh.child_tails));
+        fresh.dir_acc.remove(fresh.root);
+        self.dir_acc.absorb(std::mem::take(&mut fresh.dir_acc));
+        self.commit_special(std::mem::take(&mut fresh.special_alloc));
+        self.rebuild_upwards(target);
+        true
+    }
+
+    fn link_span(&mut self, parent: NodeId, id: NodeId, tail: NodeId) {
         let previous_tail = if self.cached_parent == Some(parent) {
             self.cached_tail
         } else {
@@ -497,14 +1342,39 @@ impl Tree {
             }
             let previous = self.child_tails.insert(parent, id);
             self.cached_parent = Some(parent);
-            previous
+            previous.or_else(|| self.children(parent).last())
         };
-        self.cached_tail = Some(id);
+        self.cached_tail = Some(tail);
         match previous_tail {
             Some(last) => self.nodes[last.index()].next_sibling = Some(id),
-            None => self.nodes[parent.index()].first_child = Some(id),
+            None => self.nodes[parent.index()].link = id.0.get(),
         }
-        self.invalidate(parent);
+    }
+
+    fn add_node(
+        &mut self,
+        parent: NodeId,
+        name: &[u16],
+        is_dir: bool,
+        bytes: Option<u64>,
+        meta: FileMeta,
+    ) -> NodeId {
+        assert!(
+            self.nodes[parent.index()].has(DIR),
+            "parent must be a directory"
+        );
+
+        let claim = self.nodes.0.claim(1, name.len());
+        let claim = claim.expect("node limit checked by scan reducer");
+        let id = claim.id(0);
+        let entry = Found {
+            name,
+            folder: is_dir,
+            bytes,
+            meta,
+        };
+        let mut group = claim.fill(parent, std::iter::once(entry), &mut self.special_alloc);
+        self.append(&mut group);
         id
     }
 }
@@ -512,6 +1382,248 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn meta(modified: u32, allocated: u64) -> FileMeta {
+        FileMeta {
+            attributes: 0x20,
+            modified,
+            space: Space::new(Some(allocated)),
+        }
+    }
+
+    #[test]
+    fn allocation_and_time_survive_compact_encoding() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let cases = [
+            (0, 0),
+            (1, 4096),
+            (4096, 4096),
+            (4097, 8192),
+            (100, 104),
+            (700, 1024),
+            (70_000, 131_072),
+            // Sparse, preallocated and compressed files use the side table.
+            (10_000_000, 65_536),
+            (10, 1 << 30),
+            (5000, 0),
+            (u64::MAX, 4096),
+        ];
+        let ids: Vec<_> = cases
+            .iter()
+            .map(|&(bytes, alloc)| {
+                tree.add_file_with(root, &wide("f"), Some(bytes), meta(77, alloc))
+            })
+            .collect();
+        for (&id, &(_, alloc)) in ids.iter().zip(&cases) {
+            assert_eq!(tree.allocated(id), Some(alloc));
+            assert_eq!(tree.modified(id), Some(77));
+        }
+        let plain = tree.add_file(root, &wide("g"), Some(5));
+        assert_eq!((tree.allocated(plain), tree.modified(plain)), (None, None));
+        tree.finalize();
+        let stats = tree.dir_stats(root).unwrap();
+        assert_eq!(stats.allocated, cases.iter().map(|c| c.1).sum::<u64>());
+        assert_eq!((stats.unallocated, stats.newest), (1, 77));
+    }
+
+    #[test]
+    fn filetime_conversion_handles_epoch_and_bounds() {
+        assert_eq!(unix_seconds(0), 0);
+        assert_eq!(unix_seconds(-5), 0);
+        assert_eq!(unix_seconds(1), 1);
+        assert_eq!(unix_seconds(116_444_736_000_000_000 + 10_000_000 * 90), 90);
+        assert_eq!(unix_seconds(i64::MAX), u32::MAX);
+    }
+
+    /// Every directory total must equal a tree built from scratch.
+    fn assert_consistent(tree: &Tree) {
+        fn visit(tree: &Tree, id: NodeId) -> (u64, u64, u64, u64, u32) {
+            let mut sum = (0, 0, 0, 0, 0);
+            for child in tree.children(id) {
+                assert_eq!(tree.parent(child), Some(id));
+                let part = if tree.is_dir(child) {
+                    let s = visit(tree, child);
+                    (s.0, s.1, s.2 + 1, s.3, s.4)
+                } else {
+                    (
+                        tree.file_bytes(child).unwrap_or(0),
+                        1,
+                        0,
+                        tree.allocated(child).unwrap_or(0),
+                        tree.modified(child).unwrap_or(0),
+                    )
+                };
+                sum = (
+                    sum.0 + part.0,
+                    sum.1 + part.1,
+                    sum.2 + part.2,
+                    sum.3 + part.3,
+                    sum.4.max(part.4),
+                );
+            }
+            let stats = tree.dir_stats(id).unwrap();
+            assert_eq!(tree.total(id).known_bytes, Some(sum.0));
+            assert_eq!(
+                (stats.files, stats.folders, stats.allocated, stats.newest),
+                (sum.1, sum.2, sum.3, sum.4)
+            );
+            sum
+        }
+        visit(tree, tree.root());
+    }
+
+    fn sample() -> (Tree, NodeId, NodeId, Vec<NodeId>) {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let a = tree.add_dir(root, &wide("a"));
+        let b = tree.add_dir(a, &wide("b"));
+        let mut files = Vec::new();
+        for (i, parent) in [root, a, b, b, b].into_iter().enumerate() {
+            files.push(tree.add_file_with(
+                parent,
+                &wide(&format!("f{i}")),
+                Some(100 << i),
+                meta(10 + i as u32, 4096),
+            ));
+        }
+        for dir in [b, a, root] {
+            tree.seal_dir(dir);
+        }
+        tree.finalize();
+        (tree, a, b, files)
+    }
+
+    #[test]
+    fn detach_removes_first_middle_and_last_entries() {
+        let (mut tree, a, b, files) = sample();
+        tree.detach(&[files[2], files[4]]);
+        assert_consistent(&tree);
+        assert_eq!(tree.children(b).collect::<Vec<_>>(), [files[3]]);
+        assert!(!tree.attached(files[4]) && tree.attached(files[3]));
+        // Appending after a removal must follow the new tail.
+        let added = tree.add_file(b, &wide("new"), Some(7));
+        tree.finalize();
+        assert_eq!(tree.children(b).collect::<Vec<_>>(), [files[3], added]);
+        assert_consistent(&tree);
+        tree.detach(&[a, b, files[3], tree.root()]);
+        assert_consistent(&tree);
+        assert!(!tree.attached(files[3]) && tree.attached(tree.root()));
+        assert_eq!(tree.children(tree.root()).collect::<Vec<_>>(), [files[0]]);
+        assert!(!tree.total(tree.root()).incomplete);
+    }
+
+    #[test]
+    fn graft_replaces_a_branch_and_keeps_other_ids() {
+        let (mut tree, a, b, files) = sample();
+        let mut fresh = tree.fork().unwrap();
+        let inner = fresh.add_dir(fresh.root(), &wide("c"));
+        let deep = fresh.add_file_with(inner, &wide("x"), Some(9), meta(500, 16));
+        let gap = fresh.add_dir(fresh.root(), &wide("locked"));
+        fresh.mark_gap(gap);
+        fresh.seal_dir(inner);
+        fresh.seal_dir(fresh.root());
+        fresh.finalize();
+        let moved = deep;
+        assert!(tree.graft(a, fresh));
+        assert_consistent(&tree);
+        assert!(!tree.attached(b) && !tree.attached(files[2]));
+        assert!(tree.attached(files[0]));
+        assert_eq!(
+            tree.path(moved, Path::new("D:\\")),
+            Path::new("D:\\a\\c\\x")
+        );
+        assert_eq!(
+            (tree.modified(moved), tree.allocated(moved)),
+            (Some(500), Some(16))
+        );
+        // The gap propagates, and a clean replacement clears it again.
+        assert!(tree.total(tree.root()).incomplete);
+        let mut clean = tree.fork().unwrap();
+        clean.seal_dir(clean.root());
+        assert!(tree.graft(a, clean));
+        assert_consistent(&tree);
+        assert!(!tree.total(tree.root()).incomplete);
+        // Entries added to an adopted folder follow its last child.
+        let mut fresh = tree.fork().unwrap();
+        let first = fresh.add_file(fresh.root(), &wide("1"), Some(1));
+        fresh.seal_dir(fresh.root());
+        assert!(tree.graft(a, fresh));
+        let second = tree.add_file(a, &wide("2"), Some(2));
+        tree.finalize();
+        assert_eq!(tree.children(a).collect::<Vec<_>>(), [first, second]);
+        assert_consistent(&tree);
+        // Detached targets and trees from another arena are refused.
+        let fork = tree.fork().unwrap();
+        assert!(!tree.graft(b, fork));
+        assert!(!tree.graft(a, Tree::new()));
+    }
+
+    #[test]
+    fn committed_groups_match_single_insertions() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let entry = |name: &'static [u16], folder: bool, bytes, allocated| Found {
+            name,
+            folder,
+            bytes,
+            meta: meta(7, allocated),
+        };
+        let arena = tree.arena();
+        let mut special = Vec::new();
+        // The later group is written first, as another thread would do.
+        let first = arena.claim(3, 4).unwrap();
+        let sub = first.id(1);
+        let second = arena.claim(1, 1).unwrap();
+        let below = arena.claim(2, 3).unwrap();
+        let entries = [
+            entry(&[1, 1], false, Some(10), 4096),
+            entry(&[2], true, None, 0),
+            entry(&[3], false, None, 0),
+        ];
+        let a = first.fill(root, entries.into_iter(), &mut special);
+        let entries = [
+            entry(&[5, 5], false, Some(1), 77),
+            entry(&[6], false, Some(0), 0),
+        ];
+        let mut c = below.fill(sub, entries.into_iter(), &mut special);
+        let mut b = second.fill(
+            root,
+            [entry(&[4], false, Some(5000), 100)].into_iter(),
+            &mut special,
+        );
+        assert_eq!(a.counts(), (2, 1, 10));
+        b.previous = a.last();
+        b.sealed = true;
+        c.sealed = true;
+        let ids: Vec<_> = special.iter().map(|entry| entry.0).collect();
+        assert!(!ids.is_sorted());
+        for group in [a, b, c] {
+            tree.commit(group);
+        }
+        tree.commit_special(special);
+        tree.finalize();
+        let names: Vec<_> = tree.children(root).map(|id| tree.name(id)[0]).collect();
+        assert_eq!(names, [1, 2, 3, 4]);
+        let allocated: Vec<_> = tree.children(root).map(|id| tree.allocated(id)).collect();
+        assert_eq!(allocated, [Some(4096), None, None, Some(100)]);
+        assert_eq!(tree.children(sub).count(), 2);
+        let total = tree.total(root);
+        assert_eq!((total.known_bytes, total.incomplete), (Some(5011), true));
+        assert_eq!(tree.total(sub), aggregate(Some(1), false, false));
+        let stats = tree.dir_stats(root).unwrap();
+        assert_eq!((stats.files, stats.folders, stats.unallocated), (5, 1, 1));
+        assert_eq!(stats.allocated, 4096 + 100 + 77);
+        // Single insertions continue after a committed group.
+        let last = tree.add_file(root, &[9], Some(1));
+        assert_eq!(tree.children(root).last(), Some(last));
+        // An empty group only changes the state of its folder.
+        let mut end = Siblings::none(sub);
+        end.gap = true;
+        tree.commit(end);
+        tree.finalize();
+        assert!(tree.total(sub).incomplete);
+    }
     use std::os::windows::ffi::OsStrExt;
 
     fn wide(text: &str) -> Vec<u16> {
@@ -553,15 +1665,16 @@ mod tests {
 
     #[test]
     fn block_boundaries_preserve_links_totals_and_capacity() {
+        const BLOCK_LEN: usize = 1 << NODE_BITS;
         let mut tree = Tree::new();
         let root = tree.root();
-        assert_eq!(tree.nodes.capacity(), 1);
         for _ in 1..BLOCK_LEN - 1 {
             tree.add_file(root, &[], Some(1));
         }
         let dir = tree.add_dir(root, &wide("sub"));
         assert_eq!(dir.index(), BLOCK_LEN - 1);
-        assert_eq!(tree.nodes.capacity(), BLOCK_LEN);
+        let nodes = |tree: &Tree| tree.nodes.0.nodes.capacity();
+        assert_eq!(nodes(&tree), BLOCK_LEN);
         let first_address = std::ptr::from_ref(&tree.nodes[0]);
         for _ in 0..BLOCK_LEN {
             tree.add_file(dir, &[], Some(2));
@@ -1016,7 +2129,8 @@ mod tests {
     #[test]
     fn name_arena_handles_block_boundaries_and_empty_names() {
         // 8-unit blocks make boundary cases easy to hit exhaustively.
-        let mut arena: NameArena<3> = NameArena::new();
+        let slab: Slab<u16, 3> = Slab::new(64);
+        let mut end = NameEnd::default();
         let names: Vec<Vec<u16>> = vec![
             vec![1, 2, 3],            // 3 units, ends at offset 3
             Vec::new(),               // empty at offset 3
@@ -1025,35 +2139,52 @@ mod tests {
             vec![9],                  // starts in the next block
             vec![10, 11, 12],         // ends at offset 4
             vec![13, 14, 15, 16, 17], // does not fit, moves to a third block
-            vec![18; 8],              // fills the third block exactly
+            vec![18; 8],              // fills the fourth block exactly
             Vec::new(),               // empty after an exact fill
-            vec![19],                 // starts in a fourth block
+            vec![19],                 // starts in a fifth block
         ];
-        let placed: Vec<(u32, &[u16])> = names
+        let placed: Vec<(usize, &[u16])> = names
             .iter()
-            .map(|name| (arena.push(name), name.as_slice()))
+            .map(|name| {
+                let start = end.claim(name.len(), 8).unwrap();
+                slab.provide(start..start + name.len());
+                for (index, &unit) in name.iter().enumerate() {
+                    // SAFETY: provided above and used by this test alone.
+                    unsafe { *slab.at(start + index) = unit };
+                }
+                (start, name.as_slice())
+            })
             .collect();
+        let get = |start: usize, len: usize| -> &[u16] {
+            if len == 0 {
+                return &[];
+            }
+            // SAFETY: written above, inside one block.
+            unsafe { std::slice::from_raw_parts(slab.at(start), len) }
+        };
 
         for &(start, expected) in &placed {
-            assert_eq!(arena.get(start, expected.len() as u16), expected);
+            assert_eq!(get(start, expected.len()), expected);
         }
         // The exact tail of the first block is readable as well.
-        assert_eq!(arena.get(0, 8), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(get(0, 8), &[1, 2, 3, 4, 5, 6, 7, 8]);
         // Names never cross a block: the 5-unit name moved to block 2.
         assert_eq!(placed[6].0, 16);
         assert_eq!(placed[7].0, 24);
         assert_eq!(placed[9].0, 32);
 
         let total_units: usize = names.iter().map(Vec::len).sum();
-        assert_eq!(arena.used_units(), total_units);
-        assert!(arena.capacity_units() >= total_units);
+        assert_eq!(end.used, total_units);
+        assert_eq!(slab.capacity(), 40);
+        end.next = u32::MAX as usize - 3;
+        assert_eq!(end.claim(5, 8), None);
     }
 
     #[test]
     fn tree_names_cross_real_block_boundaries() {
         let mut tree = Tree::new();
         let root = tree.root();
-        let block_len = 1usize << NAME_BLOCK_BITS;
+        let block_len = 1usize << NAME_BITS;
 
         // Fill the first block exactly with 4 096-unit names, then add names
         // and empty names across the next blocks.
@@ -1101,7 +2232,7 @@ mod tests {
         let root = tree.root();
         let component: Vec<u16> = (0..255u16).map(|i| 0x0100 + (i % 26)).collect();
         // Enough segments to span more than one 4M-unit name block.
-        let depth = (1usize << NAME_BLOCK_BITS) / component.len() + 17;
+        let depth = (1usize << NAME_BITS) / component.len() + 17;
         let mut parent = root;
         for _ in 0..depth {
             parent = tree.add_dir(parent, &component);
@@ -1117,6 +2248,40 @@ mod tests {
         assert_eq!(tree.path(leaf, base), expected);
         assert_eq!(tree.name(parent), component.as_slice());
         assert_eq!(tree.name(leaf), wide("leaf.bin").as_slice());
+    }
+
+    #[test]
+    fn grouped_files_keep_sibling_order_and_exact_totals() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let other = tree.add_dir(root, &[100]);
+        tree.add_file(root, &[97], Some(1));
+        tree.add_mft_files(
+            root,
+            [
+                (&[98][..], 0, FileMeta::default()),
+                (&[99][..], u64::MAX, FileMeta::default()),
+            ]
+            .into_iter(),
+        );
+        tree.add_mft_files(other, [(&[101][..], 3, FileMeta::default())].into_iter());
+        tree.add_file(root, &[102], Some(4));
+        tree.seal_dir(other);
+        tree.seal_dir(root);
+        tree.finalize();
+        assert_eq!(
+            tree.children(root)
+                .map(|id| tree.name(id)[0])
+                .collect::<Vec<_>>(),
+            [100, 97, 98, 99, 102]
+        );
+        assert!(tree.total(root).overflow);
+        let stats = tree.dir_stats(root).unwrap();
+        assert_eq!(stats.bytes, u128::from(u64::MAX) + 8);
+        assert_eq!(
+            (stats.files, stats.empty_files, stats.known_files),
+            (5, 1, 5)
+        );
     }
 
     #[test]
@@ -1199,5 +2364,490 @@ mod tests {
         let b = build(&[Some(7), Some(0), Some(u64::MAX)]);
         assert_eq!(a, aggregate(None, false, true));
         assert_eq!(a, b);
+    }
+
+    fn reference_path(tree: &Tree, id: NodeId, root: &Path) -> PathBuf {
+        let mut segments = Vec::new();
+        let mut current = id;
+        while let Some(parent) = tree.parent(current) {
+            segments.push(tree.name(current));
+            current = parent;
+        }
+        let mut path = root.to_path_buf();
+        for segment in segments.into_iter().rev() {
+            path.push(OsString::from_wide(segment));
+        }
+        path
+    }
+
+    fn reference_stats(tree: &Tree, id: NodeId) -> DirStats {
+        let mut stats = DirStats::default();
+        let mut stack: Vec<NodeId> = tree.children(id).collect();
+        while let Some(node) = stack.pop() {
+            if tree.is_dir(node) {
+                stats.folders += 1;
+                stack.extend(tree.children(node));
+            } else {
+                stats.files += 1;
+                match tree.allocated(node) {
+                    Some(n) => stats.allocated += n,
+                    None => stats.unallocated += 1,
+                }
+                stats.newest = stats.newest.max(tree.modified(node).unwrap_or(0));
+                if let Some(bytes) = tree.file_bytes(node) {
+                    stats.known_files += 1;
+                    stats.bytes += u128::from(bytes);
+                    stats.empty_files += u64::from(bytes == 0);
+                }
+            }
+        }
+        stats
+    }
+
+    #[test]
+    fn incremental_totals_and_stats_match_reference_operations() {
+        #[derive(Clone)]
+        struct RefNode {
+            is_dir: bool,
+            sealed: bool,
+            gap: bool,
+            file_bytes: Option<u64>,
+            children: Vec<usize>,
+        }
+
+        fn reference_totals(nodes: &[RefNode]) -> Vec<Aggregate> {
+            let mut totals = vec![aggregate(Some(0), false, false); nodes.len()];
+            for (index, node) in nodes.iter().enumerate().rev() {
+                if !node.is_dir {
+                    totals[index] = aggregate(
+                        Some(node.file_bytes.unwrap_or(0)),
+                        node.file_bytes.is_none() || node.gap,
+                        false,
+                    );
+                    continue;
+                }
+                let mut known_bytes = Some(0u64);
+                let mut incomplete = !node.sealed || node.gap;
+                let mut overflow = false;
+                for &child in &node.children {
+                    let child_total = totals[child];
+                    incomplete |= child_total.incomplete;
+                    if child_total.overflow || child_total.known_bytes.is_none() {
+                        known_bytes = None;
+                        overflow = true;
+                    } else if !overflow {
+                        let bytes = child_total.known_bytes.unwrap_or(0);
+                        match known_bytes.and_then(|acc| acc.checked_add(bytes)) {
+                            Some(sum) => known_bytes = Some(sum),
+                            None => {
+                                known_bytes = None;
+                                overflow = true;
+                            }
+                        }
+                    }
+                }
+                totals[index] = aggregate(
+                    if overflow { None } else { known_bytes },
+                    incomplete,
+                    overflow,
+                );
+            }
+            totals
+        }
+
+        let mut state = 0x9e37_79b9u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize
+        };
+        let byte_variants = [
+            Some(0u64),
+            Some(1),
+            Some(7),
+            Some(u64::MAX),
+            Some(u64::MAX - 1),
+            None,
+        ];
+        for case in 0..6 {
+            let mut tree = Tree::new();
+            let root = tree.root();
+            let mut ids = vec![root];
+            let mut dirs = vec![0usize];
+            let mut nodes = vec![RefNode {
+                is_dir: true,
+                sealed: false,
+                gap: false,
+                file_bytes: None,
+                children: Vec::new(),
+            }];
+            for step in 0..260 {
+                let target = ids[next() % ids.len()];
+                match next() % 10 {
+                    0..=4 => {
+                        let parent = dirs[next() % dirs.len()];
+                        let bytes = byte_variants[next() % byte_variants.len()];
+                        let name = wide(&format!("f{case}-{step}"));
+                        let id = tree.add_file(ids[parent], &name, bytes);
+                        let index = ids.len();
+                        ids.push(id);
+                        nodes.push(RefNode {
+                            is_dir: false,
+                            sealed: true,
+                            gap: false,
+                            file_bytes: bytes,
+                            children: Vec::new(),
+                        });
+                        nodes[parent].children.push(index);
+                    }
+                    5..=6 => {
+                        let parent = dirs[next() % dirs.len()];
+                        let name = wide(&format!("d{case}-{step}"));
+                        let id = tree.add_dir(ids[parent], &name);
+                        let index = ids.len();
+                        ids.push(id);
+                        dirs.push(index);
+                        nodes.push(RefNode {
+                            is_dir: true,
+                            sealed: false,
+                            gap: false,
+                            file_bytes: None,
+                            children: Vec::new(),
+                        });
+                        nodes[parent].children.push(index);
+                    }
+                    7 => {
+                        let dir = dirs[next() % dirs.len()];
+                        tree.seal_dir(ids[dir]);
+                        nodes[dir].sealed = true;
+                    }
+                    8 => {
+                        tree.mark_gap(target);
+                        nodes[target.index()].gap = true;
+                    }
+                    _ => {
+                        tree.finalize();
+                        let expected = reference_totals(&nodes);
+                        for (index, &id) in ids.iter().enumerate() {
+                            assert_eq!(
+                                tree.total(id),
+                                expected[index],
+                                "case {case} step {step} node {index}"
+                            );
+                        }
+                    }
+                }
+                if step % 13 == 0 {
+                    tree.finalize();
+                    let expected = reference_totals(&nodes);
+                    for (index, &id) in ids.iter().enumerate() {
+                        assert_eq!(
+                            tree.total(id),
+                            expected[index],
+                            "case {case} step {step} node {index}"
+                        );
+                        if nodes[index].is_dir {
+                            assert_eq!(
+                                tree.dir_stats(id),
+                                Some(reference_stats(&tree, id)),
+                                "case {case} step {step} dir {index}"
+                            );
+                        } else {
+                            assert_eq!(tree.dir_stats(id), None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_finalize_handles_overflow_and_late_changes() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let dir = tree.add_dir(root, &wide("d"));
+        let first = tree.add_file(dir, &wide("max"), Some(u64::MAX));
+        tree.seal_dir(dir);
+        tree.seal_dir(root);
+        tree.finalize();
+        assert_eq!(tree.total(dir), aggregate(Some(u64::MAX), false, false));
+        assert_eq!(tree.total(root), aggregate(Some(u64::MAX), false, false));
+
+        tree.add_file(dir, &wide("one"), Some(1));
+        tree.finalize();
+        assert_eq!(tree.total(dir), aggregate(None, false, true));
+        assert_eq!(tree.total(root), aggregate(None, false, true));
+        assert_eq!(
+            tree.dir_stats(dir),
+            Some(DirStats {
+                files: 2,
+                folders: 0,
+                empty_files: 0,
+                known_files: 2,
+                bytes: u128::from(u64::MAX) + 1,
+                unallocated: 2,
+                ..Default::default()
+            })
+        );
+
+        tree.mark_gap(first);
+        tree.finalize();
+        assert_eq!(tree.total(dir), aggregate(None, true, true));
+        assert_eq!(tree.total(root), aggregate(None, true, true));
+        assert_eq!(tree.dir_stats(first), None);
+    }
+
+    #[test]
+    fn mark_gap_after_complete_finalize_propagates_and_keeps_invariants() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let a = tree.add_dir(root, &wide("a"));
+        let b = tree.add_dir(a, &wide("b"));
+        let leaf = tree.add_file(b, &wide("f"), Some(10));
+        tree.seal_dir(b);
+        tree.seal_dir(a);
+        tree.seal_dir(root);
+        tree.finalize();
+        assert_eq!(tree.total(root), aggregate(Some(10), false, false));
+        assert_eq!(tree.total(a), aggregate(Some(10), false, false));
+        assert_eq!(tree.total(b), aggregate(Some(10), false, false));
+
+        // A gap on a directory that was already complete and finalized must
+        // propagate to every ancestor.
+        tree.mark_gap(b);
+        tree.finalize();
+        assert_eq!(tree.total(b), aggregate(Some(10), true, false));
+        assert_eq!(tree.total(a), aggregate(Some(10), true, false));
+        assert_eq!(tree.total(root), aggregate(Some(10), true, false));
+
+        // Adding bytes after that gap must not underflow parent accumulators.
+        tree.add_file(b, &wide("late"), Some(1));
+        tree.finalize();
+        assert_eq!(tree.total(b), aggregate(Some(11), true, false));
+        assert_eq!(tree.total(a), aggregate(Some(11), true, false));
+        assert_eq!(tree.total(root), aggregate(Some(11), true, false));
+
+        // Gap on a directory with children, on a file, and repeated sealing
+        // and finalizing all keep the same totals as the reference.
+        let c = tree.add_dir(b, &wide("c"));
+        let c_file = tree.add_file(c, &wide("cf"), Some(2));
+        tree.seal_dir(c);
+        tree.finalize();
+        assert_eq!(tree.total(c), aggregate(Some(2), false, false));
+        assert_eq!(tree.total(b), aggregate(Some(13), true, false));
+        assert_eq!(tree.total(root), aggregate(Some(13), true, false));
+
+        tree.mark_gap(c);
+        tree.mark_gap(leaf);
+        tree.mark_gap(a);
+        tree.finalize();
+        assert_eq!(tree.total(c), aggregate(Some(2), true, false));
+        assert_eq!(tree.total(c_file), aggregate(Some(2), false, false));
+        assert_eq!(tree.total(leaf), aggregate(Some(10), true, false));
+        assert_eq!(tree.total(b), aggregate(Some(13), true, false));
+        assert_eq!(tree.total(a), aggregate(Some(13), true, false));
+        assert_eq!(tree.total(root), aggregate(Some(13), true, false));
+
+        tree.mark_gap(c);
+        tree.seal_dir(b);
+        tree.seal_dir(c);
+        tree.seal_dir(root);
+        tree.finalize();
+        tree.finalize();
+        assert_eq!(tree.total(c), aggregate(Some(2), true, false));
+        assert_eq!(tree.total(b), aggregate(Some(13), true, false));
+        assert_eq!(tree.total(root), aggregate(Some(13), true, false));
+        for id in [root, a, b, c, leaf, c_file] {
+            assert_eq!(
+                tree.dir_stats(id).map(|stats| stats.files),
+                if tree.is_dir(id) {
+                    Some(
+                        ids_below(&tree, id)
+                            .into_iter()
+                            .filter(|&node| !tree.is_dir(node))
+                            .count() as u64,
+                    )
+                } else {
+                    None
+                }
+            );
+        }
+
+        // Overflow combined with a gap on a complete directory.
+        let mut overflow = Tree::new();
+        let root = overflow.root();
+        let dir = overflow.add_dir(root, &wide("d"));
+        overflow.add_file(dir, &wide("max"), Some(u64::MAX));
+        overflow.seal_dir(dir);
+        overflow.seal_dir(root);
+        overflow.finalize();
+        assert_eq!(
+            overflow.total(root),
+            aggregate(Some(u64::MAX), false, false)
+        );
+        overflow.mark_gap(dir);
+        overflow.finalize();
+        assert_eq!(overflow.total(root), aggregate(Some(u64::MAX), true, false));
+        overflow.add_file(dir, &wide("one"), Some(1));
+        overflow.finalize();
+        assert_eq!(overflow.total(dir), aggregate(None, true, true));
+        assert_eq!(overflow.total(root), aggregate(None, true, true));
+    }
+
+    fn ids_below(tree: &Tree, id: NodeId) -> Vec<NodeId> {
+        let mut found = Vec::new();
+        let mut stack: Vec<NodeId> = tree.children(id).collect();
+        while let Some(node) = stack.pop() {
+            found.push(node);
+            stack.extend(tree.children(node));
+        }
+        found
+    }
+
+    #[test]
+    fn dir_stats_match_subtree_walk() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let a = tree.add_dir(root, &wide("a"));
+        let b = tree.add_dir(a, &wide("b"));
+        let c = tree.add_dir(b, &wide("c"));
+        tree.add_file(a, &wide("zero"), Some(0));
+        tree.add_file(a, &wide("five"), Some(5));
+        tree.add_file(a, &wide("unknown"), None);
+        tree.add_file(b, &wide("zero2"), Some(0));
+        for id in [root, a, b, c] {
+            tree.seal_dir(id);
+        }
+        tree.finalize();
+
+        assert_eq!(
+            tree.dir_stats(root),
+            Some(DirStats {
+                files: 4,
+                folders: 3,
+                empty_files: 2,
+                known_files: 3,
+                bytes: 5,
+                unallocated: 4,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            tree.dir_stats(a),
+            Some(DirStats {
+                files: 4,
+                folders: 2,
+                empty_files: 2,
+                known_files: 3,
+                bytes: 5,
+                unallocated: 4,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            tree.dir_stats(b),
+            Some(DirStats {
+                files: 1,
+                folders: 1,
+                empty_files: 1,
+                known_files: 1,
+                bytes: 0,
+                unallocated: 1,
+                ..Default::default()
+            })
+        );
+        assert_eq!(tree.dir_stats(c), Some(DirStats::default()));
+        for id in [root, a, b, c] {
+            assert_eq!(tree.dir_stats(id), Some(reference_stats(&tree, id)));
+        }
+        let file = tree
+            .children(a)
+            .find(|id| tree.name(*id) == wide("five").as_slice())
+            .unwrap();
+        assert_eq!(tree.dir_stats(file), None);
+        assert_eq!(tree.dir_stats(file), None);
+        assert_eq!(tree.dir_stats(NodeId::new(999)), None);
+
+        // Stats stay at the last finalized value until the next finalize and
+        // pick up late additions afterwards.
+        tree.add_file(b, &wide("late"), Some(3));
+        tree.seal_dir(c);
+        tree.mark_gap(c);
+        assert_eq!(tree.dir_stats(root).unwrap().files, 4);
+        tree.finalize();
+        assert_eq!(tree.dir_stats(root).unwrap().files, 5);
+        assert_eq!(tree.dir_stats(root).unwrap().bytes, 8);
+        assert_eq!(tree.dir_stats(root).unwrap().folders, 3);
+        for id in [root, a, b, c] {
+            assert_eq!(tree.dir_stats(id), Some(reference_stats(&tree, id)));
+        }
+    }
+
+    #[test]
+    fn path_matches_reference_for_generated_names_and_roots() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let names: Vec<Vec<u16>> = vec![
+            wide("plain"),
+            wide("Łódź"),
+            vec![0xD83D, 0xDE00, 0xD800, 0x0064],
+            Vec::new(),
+            vec![0x0066, 0xDC00, 0x0069],
+        ];
+        let dir_a = tree.add_dir(root, &names[0]);
+        let dir_b = tree.add_dir(dir_a, &names[1]);
+        let file_c = tree.add_file(dir_b, &names[2], Some(1));
+        let file_d = tree.add_file(dir_a, &names[3], Some(2));
+        let dir_e = tree.add_dir(root, &names[4]);
+        let file_f = tree.add_file(dir_e, &names[0], Some(3));
+        let ids = [root, dir_a, dir_b, file_c, file_d, dir_e, file_f];
+        let roots = [
+            Path::new(""),
+            Path::new(r"C:\"),
+            Path::new(r"C:\scan"),
+            Path::new(r"C:"),
+            Path::new(r"relative\dir"),
+            Path::new(r"\base"),
+            Path::new(r"\\server\share"),
+            Path::new(r"C:/scan"),
+        ];
+        for &root_path in &roots {
+            for &id in &ids {
+                assert_eq!(
+                    tree.path(id, root_path),
+                    reference_path(&tree, id, root_path),
+                    "root {root_path:?} id {id:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn path_keeps_legacy_semantics_for_unusual_components() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let unusual: Vec<Vec<u16>> =
+            vec![wide(r"a\b"), wide("/slash"), wide(r"\abs"), wide("X:rel")];
+        let mut ids = vec![root];
+        let mut parent = root;
+        for name in &unusual {
+            parent = tree.add_dir(parent, name);
+            ids.push(parent);
+        }
+        let leaf = tree.add_file(parent, &wide("leaf"), Some(1));
+        ids.push(leaf);
+        for root_path in [
+            Path::new(""),
+            Path::new(r"C:\scan"),
+            Path::new(r"C:\"),
+            Path::new(r"relative\dir"),
+        ] {
+            for &id in &ids {
+                assert_eq!(
+                    tree.path(id, root_path),
+                    reference_path(&tree, id, root_path),
+                    "root {root_path:?} id {id:?}"
+                );
+            }
+        }
     }
 }

@@ -56,6 +56,18 @@ pub(crate) struct ProfileReport {
     pub peak_working_set_bytes: u64,
     pub private_bytes: u64,
     pub peak_private_bytes: u64,
+    /// Median apply/accept time per repeat.
+    pub apply_ms: f64,
+    /// Median incremental and terminal finalize time per repeat.
+    pub finalize_ms: f64,
+    /// Terminal plus incremental finalize count of the last repeat.
+    pub finalize_count: u64,
+    /// Median time after the last batch up to terminal acceptance.
+    pub drain_ms: f64,
+    /// Median worker join time after terminal acceptance.
+    pub join_ms: f64,
+    /// Change batches applied in the last repeat.
+    pub batches: u64,
 }
 
 /// Runs `repeats` full scans of `root` (workers clamped to 1..=64), each via
@@ -73,12 +85,18 @@ pub(crate) fn run_profile(
     let mut files = 0_u64;
     let mut directories = 0_u64;
     let mut known_bytes = 0_u128;
+    let mut apply_ms = Vec::with_capacity(repeats);
+    let mut finalize_ms = Vec::with_capacity(repeats);
+    let mut drain_ms = Vec::with_capacity(repeats);
+    let mut join_ms = Vec::with_capacity(repeats);
+    let mut finalize_count = 0_u64;
+    let mut batches = 0_u64;
     let mut memory = MemorySample::default();
     for _ in 0..repeats {
         let started = Instant::now();
         let session = ScanSession::start(root.to_path_buf(), workers);
         if let Some(log) = logger {
-            log.attach(&mut session.data().lock().unwrap_or_else(|e| e.into_inner()));
+            log.attach(&mut session.data().write().unwrap_or_else(|e| e.into_inner()));
         }
         session.wait();
         let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
@@ -86,11 +104,17 @@ pub(crate) fn run_profile(
         // numbers describe the live scan rather than the post-drop heap.
         let live = current_memory();
         let shared = session.data();
-        let data = shared.lock().unwrap_or_else(|error| error.into_inner());
+        let data = shared.read().unwrap_or_else(|error| error.into_inner());
         statuses.push(status_label(data.phase).to_owned());
         files = data.files;
         directories = data.directories;
         known_bytes = data.known_bytes;
+        apply_ms.push(data.apply_ms);
+        finalize_ms.push(data.finalize_ms);
+        drain_ms.push(data.drain_ms);
+        join_ms.push(data.join_ms);
+        finalize_count = data.finalize_count;
+        batches = data.batches;
         scan_ms.push(elapsed_ms);
         memory.peak_working_set_bytes = memory
             .peak_working_set_bytes
@@ -121,6 +145,12 @@ pub(crate) fn run_profile(
         peak_working_set_bytes: memory.peak_working_set_bytes,
         private_bytes: memory.private_bytes,
         peak_private_bytes: memory.peak_private_bytes,
+        apply_ms: median(&apply_ms),
+        finalize_ms: median(&finalize_ms),
+        finalize_count,
+        drain_ms: median(&drain_ms),
+        join_ms: median(&join_ms),
+        batches,
     }
 }
 
@@ -141,6 +171,12 @@ pub(crate) fn profile_to_json(report: &ProfileReport) -> String {
         "peak_working_set_bytes": report.peak_working_set_bytes,
         "private_bytes": report.private_bytes,
         "peak_private_bytes": report.peak_private_bytes,
+        "apply_ms": report.apply_ms,
+        "finalize_ms": report.finalize_ms,
+        "finalize_count": report.finalize_count,
+        "drain_ms": report.drain_ms,
+        "join_ms": report.join_ms,
+        "batches": report.batches,
     })
     .to_string()
 }
@@ -173,7 +209,7 @@ pub(crate) fn run_cancel_profile(
     let shared = session.data();
 
     let (reached, entries_before_cancel) = loop {
-        let data = shared.lock().unwrap_or_else(|error| error.into_inner());
+        let data = shared.read().unwrap_or_else(|error| error.into_inner());
         let entries = data.files.saturating_add(data.directories);
         if data.phase.is_terminal() {
             break (false, entries);
@@ -187,7 +223,7 @@ pub(crate) fn run_cancel_profile(
 
     if !reached {
         session.wait();
-        let data = shared.lock().unwrap_or_else(|error| error.into_inner());
+        let data = shared.read().unwrap_or_else(|error| error.into_inner());
         return CancelReport {
             root: root_text,
             workers,
@@ -206,7 +242,7 @@ pub(crate) fn run_cancel_profile(
     session.cancel();
     let elapsed_ms = || started.elapsed().as_secs_f64() * 1_000.0;
     let phase_after_cancel = shared
-        .lock()
+        .read()
         .unwrap_or_else(|error| error.into_inner())
         .phase;
     let mut cancel_to_terminal_ms = None;
@@ -221,7 +257,7 @@ pub(crate) fn run_cancel_profile(
     };
     while cancel_to_terminal_ms.is_none() {
         let phase = shared
-            .lock()
+            .read()
             .unwrap_or_else(|error| error.into_inner())
             .phase;
         if phase.is_terminal() {
@@ -233,7 +269,7 @@ pub(crate) fn run_cancel_profile(
     let cancel_to_terminal_ms = cancel_to_terminal_ms.unwrap_or_else(elapsed_ms);
     session.wait();
     let cancel_to_worker_done_ms = elapsed_ms();
-    let data = shared.lock().unwrap_or_else(|error| error.into_inner());
+    let data = shared.read().unwrap_or_else(|error| error.into_inner());
     CancelReport {
         root: root_text,
         workers,
@@ -341,6 +377,12 @@ mod tests {
         assert!(report.peak_working_set_bytes > 0);
         assert!(report.private_bytes > 0);
         assert!(report.peak_private_bytes >= report.private_bytes);
+        assert!(report.apply_ms >= 0.0 && report.apply_ms.is_finite());
+        assert!(report.finalize_ms >= 0.0 && report.finalize_ms.is_finite());
+        assert!(report.finalize_count >= 1);
+        assert!(report.drain_ms >= 0.0 && report.drain_ms.is_finite());
+        assert!(report.join_ms >= 0.0 && report.join_ms.is_finite());
+        assert!(report.batches > 0);
 
         let text = profile_to_json(&report);
         let value: Value = serde_json::from_str(&text).unwrap();
@@ -361,10 +403,16 @@ mod tests {
             "peak_working_set_bytes",
             "private_bytes",
             "peak_private_bytes",
+            "apply_ms",
+            "finalize_ms",
+            "finalize_count",
+            "drain_ms",
+            "join_ms",
+            "batches",
         ] {
             assert!(object.contains_key(key), "missing key: {key}");
         }
-        assert_eq!(object.len(), 15);
+        assert_eq!(object.len(), 21);
         assert!(value["peak_private_bytes"].as_u64().unwrap() > 0);
         assert_eq!(value["repeats"], json!(2));
         assert_eq!(value["workers"], json!(2));
@@ -373,6 +421,9 @@ mod tests {
         assert_eq!(value["files"], json!(fixture.files));
         assert_eq!(value["known_bytes"], json!(fixture.known_bytes));
         assert_eq!(value["directories"], json!(fixture.directories));
+        assert_eq!(value["batches"], json!(report.batches));
+        assert_eq!(value["finalize_count"], json!(report.finalize_count));
+        assert!(value["batches"].as_u64().unwrap() > 0);
         fixture::remove_scale(&fixture.root).unwrap();
     }
 

@@ -154,6 +154,12 @@ foreach ($scale in $scaleList) {
             }
             first_ms = $firstMs
             warm_median_ms = $warmMedianMs
+            apply_ms = [double]$profileInfo.apply_ms
+            finalize_ms = [double]$profileInfo.finalize_ms
+            finalize_count = [int64]$profileInfo.finalize_count
+            drain_ms = [double]$profileInfo.drain_ms
+            join_ms = [double]$profileInfo.join_ms
+            batches = [int64]$profileInfo.batches
             counts_match = $countsMatch
             ram_log = if (Test-Path -LiteralPath $ramLogPath -PathType Leaf) { $ramLogName } else { $null }
             profile = $profileInfo
@@ -212,9 +218,20 @@ $rows = foreach ($entry in $scaleResults) {
         cancel_ms = [Math]::Round([double]$entry.cancel.cancel_to_terminal_ms, 2)
         profile_status = $profileStatus
         cancel_status = [string]$entry.cancel.terminal_status
+        batches = [int64]$entry.profile.batches
+        apply_ms = [Math]::Round([double]$entry.profile.apply_ms, 2)
+        finalize_ms = [Math]::Round([double]$entry.profile.finalize_ms, 2)
+        finalize_count = [int64]$entry.profile.finalize_count
+        drain_ms = [Math]::Round([double]$entry.profile.drain_ms, 2)
+        join_ms = [Math]::Round([double]$entry.profile.join_ms, 2)
     }
 }
 $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+$rows |
+    Select-Object scale, batches, apply_ms, finalize_ms, finalize_count, drain_ms, join_ms |
+    Format-Table -AutoSize |
+    Out-String -Width 200 |
+    Write-Host
 Write-Host "Report saved to $reportPath"
 
 if ($allGood) {

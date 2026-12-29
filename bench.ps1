@@ -85,7 +85,7 @@ function Invoke-Sample($Fixture, [int]$Workers, [int]$Round) {
         queries = $sample.queries
         delegated = $sample.delegated
         workers_used = $sample.workers_used
-        max_local_depth = $sample.max_local_depth
+        max_queued = $sample.max_queued
     }
 }
 

@@ -98,18 +98,20 @@ pub struct LayoutInput<'a> {
 /// Members hidden inside the "Pozostałe" tile, in layout order.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct OtherGroup {
+    /// Empty when the caller had already summed the group.
     pub members: Vec<NodeId>,
+    pub count: usize,
     pub known_bytes: u128,
 }
 
 impl OtherGroup {
     pub fn len(&self) -> usize {
-        self.members.len()
+        self.count
     }
 
     #[allow(dead_code)] // Part of the layout API used by tests.
     pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
+        self.count == 0
     }
 }
 
@@ -221,6 +223,7 @@ pub fn compute_layout(
         }
         entries.push((TileId::Other, known_bytes as f64));
         other = Some(OtherGroup {
+            count: members.len(),
             members,
             known_bytes,
         });
@@ -231,11 +234,21 @@ pub fn compute_layout(
         }
     }
 
+    place(key, &entries, other, selected)
+}
+
+/// Assigns rectangles to ranked entries.
+fn place(
+    key: LayoutKey,
+    entries: &[(TileId, f64)],
+    other: Option<OtherGroup>,
+    selected: Option<NodeId>,
+) -> LayoutSnapshot {
     let width = key.width();
     let height = key.height();
     let tiles = if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
         squarify(
-            &entries,
+            entries,
             Rect {
                 x: 0.0,
                 y: 0.0,
@@ -432,12 +445,71 @@ impl NestedSnapshot {
     }
 }
 
+/// Borrowed input node for the nested layout; the top-level list can point
+/// into the tree's name arena without copying every name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NestedItemRef<'a> {
+    pub id: NodeId,
+    pub bytes: u128,
+    pub name: &'a [u16],
+    pub is_dir: bool,
+}
+
+/// Shared access to an input node, implemented for owned and borrowed items.
+trait NestedItemLike {
+    fn id(&self) -> NodeId;
+    fn bytes(&self) -> u128;
+    fn name(&self) -> &[u16];
+    fn is_dir(&self) -> bool;
+}
+
+impl NestedItemLike for NestedItem {
+    fn id(&self) -> NodeId {
+        self.id
+    }
+
+    fn bytes(&self) -> u128 {
+        self.bytes
+    }
+
+    fn name(&self) -> &[u16] {
+        &self.name
+    }
+
+    fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+}
+
+impl NestedItemLike for NestedItemRef<'_> {
+    fn id(&self) -> NodeId {
+        self.id
+    }
+
+    fn bytes(&self) -> u128 {
+        self.bytes
+    }
+
+    fn name(&self) -> &[u16] {
+        self.name
+    }
+
+    fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+}
+
+/// Returned by a child-count callback that does not know the count; the
+/// budget preflight is skipped for that directory.
+const UNKNOWN_CHILD_COUNT: usize = usize::MAX;
+
 /// Computes the nested layout in the origin-anchored area of
 /// `key.width() x key.height()`. The top level follows the same rules as
 /// [`compute_layout`]; directory tiles that are large enough and have a
 /// remaining budget fetch their children through `children_of` (only when the
 /// tile is actually going to be divided) and recurse up to `config.max_depth`.
 /// The result is deterministic regardless of input order.
+#[allow(dead_code)] // Part of the layout API used by tests.
 pub fn compute_nested_layout<F>(
     key: LayoutKey,
     items: &[NestedItem],
@@ -447,6 +519,132 @@ pub fn compute_nested_layout<F>(
 ) -> NestedSnapshot
 where
     F: FnMut(NodeId) -> Vec<NestedItem>,
+{
+    compute_nested_layout_with_count(key, items, config, selected, children_of, &mut |_| {
+        UNKNOWN_CHILD_COUNT
+    })
+}
+
+/// Like [`compute_nested_layout`], but asks `count_positive` how many
+/// positive-weight children a directory has before calling `children_of` when
+/// the remaining tile budget is below [`NESTED_MAX_CHILDREN`]. A directory with
+/// more children than the remaining budget can never be subdivided, so the
+/// expensive children fetch is skipped. `count_positive` must return the count
+/// `children_of` would yield before the [`NESTED_MAX_CHILDREN`] cap, or
+/// `usize::MAX` when unknown (disabling the preflight). The resulting layout is
+/// identical either way.
+#[allow(dead_code)] // Part of the layout API used by tests.
+pub fn compute_nested_layout_with_count<F, C>(
+    key: LayoutKey,
+    items: &[NestedItem],
+    config: NestedConfig,
+    selected: Option<NodeId>,
+    children_of: &mut F,
+    count_positive: &mut C,
+) -> NestedSnapshot
+where
+    F: FnMut(NodeId) -> Vec<NestedItem>,
+    C: FnMut(NodeId) -> usize,
+{
+    compute_nested_layout_generic(
+        key,
+        items,
+        None,
+        config,
+        selected,
+        children_of,
+        count_positive,
+    )
+}
+
+/// Borrowed-item variant of [`compute_nested_layout`].
+#[allow(dead_code)] // Part of the layout API used by tests.
+pub fn compute_nested_layout_borrowed<F>(
+    key: LayoutKey,
+    items: &[NestedItemRef<'_>],
+    config: NestedConfig,
+    selected: Option<NodeId>,
+    children_of: &mut F,
+) -> NestedSnapshot
+where
+    F: FnMut(NodeId) -> Vec<NestedItem>,
+{
+    compute_nested_layout_borrowed_with_count(
+        key,
+        items,
+        config,
+        selected,
+        children_of,
+        &mut |_| UNKNOWN_CHILD_COUNT,
+    )
+}
+
+/// Borrowed-item variant of [`compute_nested_layout_with_count`].
+#[allow(dead_code)] // Part of the layout API used by tests.
+pub fn compute_nested_layout_borrowed_with_count<F, C>(
+    key: LayoutKey,
+    items: &[NestedItemRef<'_>],
+    config: NestedConfig,
+    selected: Option<NodeId>,
+    children_of: &mut F,
+    count_positive: &mut C,
+) -> NestedSnapshot
+where
+    F: FnMut(NodeId) -> Vec<NestedItem>,
+    C: FnMut(NodeId) -> usize,
+{
+    compute_nested_layout_generic(
+        key,
+        items,
+        None,
+        config,
+        selected,
+        children_of,
+        count_positive,
+    )
+}
+
+/// Layout of a top level that the caller has already cut down. `items` are the
+/// largest entries with a positive size, at most the configured number of tiles,
+/// and `rest` sums the others.
+pub fn compute_ranked_layout<'n, F, C>(
+    key: LayoutKey,
+    items: &[NestedItemRef<'n>],
+    rest: Option<OtherGroup>,
+    config: NestedConfig,
+    selected: Option<NodeId>,
+    children_of: &mut F,
+    count_positive: &mut C,
+) -> NestedSnapshot
+where
+    F: FnMut(NodeId) -> Vec<NestedItemRef<'n>>,
+    C: FnMut(NodeId) -> usize,
+{
+    compute_nested_layout_generic(
+        key,
+        items,
+        rest,
+        config,
+        selected,
+        children_of,
+        count_positive,
+    )
+}
+
+fn compute_nested_layout_generic<I, J, F, C>(
+    key: LayoutKey,
+    items: &[I],
+    rest: Option<OtherGroup>,
+    config: NestedConfig,
+    selected: Option<NodeId>,
+    children_of: &mut F,
+    count_positive: &mut C,
+) -> NestedSnapshot
+where
+    I: NestedItemLike,
+    J: NestedItemLike,
+    F: FnMut(NodeId) -> Vec<J>,
+    C: FnMut(NodeId) -> usize,
 {
     let width = key.width();
     let height = key.height();
@@ -464,18 +662,29 @@ where
     let top_level_max = config.top_level_max.min(max_tiles);
     let mut inputs: Vec<LayoutInput<'_>> = Vec::with_capacity(items.len());
     inputs.extend(items.iter().map(|item| LayoutInput {
-        id: item.id,
-        bytes: item.bytes,
-        name: &item.name,
+        id: item.id(),
+        bytes: item.bytes(),
+        name: item.name(),
     }));
-    let flat = compute_layout(
-        key,
-        &inputs,
-        LayoutConfig {
-            max_tiles: top_level_max,
-        },
-        selected,
-    );
+    let flat = match rest {
+        Some(rest) => {
+            inputs.sort_by(compare_layout_inputs);
+            let mut entries: Vec<_> = inputs
+                .iter()
+                .map(|item| (TileId::Node(item.id), item.bytes as f64))
+                .collect();
+            entries.push((TileId::Other, rest.known_bytes as f64));
+            place(key, &entries, Some(rest), selected)
+        }
+        None => compute_layout(
+            key,
+            &inputs,
+            LayoutConfig {
+                max_tiles: top_level_max,
+            },
+            selected,
+        ),
+    };
     let LayoutSnapshot {
         tiles: flat_tiles,
         other,
@@ -505,8 +714,8 @@ where
         dirs.sort_unstable_by_key(|&(id, _)| id);
         dirs.dedup_by_key(|(id, _)| *id);
         for item in items {
-            if let Ok(position) = dirs.binary_search_by_key(&item.id, |&(id, _)| id) {
-                dirs[position].1 = item.is_dir;
+            if let Ok(position) = dirs.binary_search_by_key(&item.id(), |&(id, _)| id) {
+                dirs[position].1 = item.is_dir();
             }
         }
         let mut builder = NestedBuilder {
@@ -514,6 +723,7 @@ where
             max_tiles,
             config,
             children_of,
+            count_positive,
         };
         for index in 0..top_count {
             let tile = builder.tiles[index];
@@ -536,19 +746,19 @@ where
     }
 }
 
-struct NestedBuilder<'a, F>
-where
-    F: FnMut(NodeId) -> Vec<NestedItem>,
-{
+struct NestedBuilder<'a, F, C> {
     tiles: &'a mut Vec<NestedTile>,
     max_tiles: usize,
     config: NestedConfig,
     children_of: &'a mut F,
+    count_positive: &'a mut C,
 }
 
-impl<F> NestedBuilder<'_, F>
+impl<J, F, C> NestedBuilder<'_, F, C>
 where
-    F: FnMut(NodeId) -> Vec<NestedItem>,
+    J: NestedItemLike,
+    F: FnMut(NodeId) -> Vec<J>,
+    C: FnMut(NodeId) -> usize,
 {
     fn subdivide(&mut self, parent: NestedTile, parent_id: NodeId) {
         if self.tiles.len() >= self.max_tiles {
@@ -570,14 +780,24 @@ where
         if self.tiles.len().saturating_add(budget_required) > self.max_tiles {
             return;
         }
+        // Preflight: with fewer remaining tiles than the per-directory cap, a
+        // directory whose positive children exceed the remaining budget can
+        // never be subdivided; skip the expensive children fetch.
+        let remaining = self.max_tiles - self.tiles.len();
+        if remaining < NESTED_MAX_CHILDREN {
+            let available = (self.count_positive)(parent_id);
+            if available != UNKNOWN_CHILD_COUNT && available > remaining {
+                return;
+            }
+        }
 
         let mut children = (self.children_of)(parent_id);
-        children.retain(|child| child.bytes > 0);
-        let compare = |a: &NestedItem, b: &NestedItem| {
-            b.bytes
-                .cmp(&a.bytes)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.id.cmp(&b.id))
+        children.retain(|child| child.bytes() > 0);
+        let compare = |a: &J, b: &J| {
+            b.bytes()
+                .cmp(&a.bytes())
+                .then_with(|| a.name().cmp(b.name()))
+                .then_with(|| a.id().cmp(&b.id()))
         };
         if children.len() > NESTED_MAX_CHILDREN {
             children.select_nth_unstable_by(NESTED_MAX_CHILDREN - 1, compare);
@@ -594,7 +814,7 @@ where
 
         let entries: Vec<(TileId, f64)> = children
             .iter()
-            .map(|child| (TileId::Node(child.id), child.bytes as f64))
+            .map(|child| (TileId::Node(child.id()), child.bytes() as f64))
             .collect();
         let rects = squarify(&entries, inner);
         if rects.len() != children.len() {
@@ -608,7 +828,7 @@ where
                 .iter()
                 .zip(rects)
                 .map(|(child, laid_out)| NestedTile {
-                    id: TileId::Node(child.id),
+                    id: TileId::Node(child.id()),
                     rect: laid_out.rect,
                     depth: child_depth,
                 }),
@@ -616,16 +836,16 @@ where
         let end = self.tiles.len();
         for offset in 0..(end - start) {
             let child = &children[offset];
-            if child.is_dir {
+            if child.is_dir() {
                 let tile = self.tiles[start + offset];
-                self.subdivide(tile, child.id);
+                self.subdivide(tile, child.id());
             }
         }
     }
 }
 
 /// Adaptive chrome for a tile: padding and header grow with tile size.
-fn chrome_for(rect: Rect, config: &NestedConfig) -> (f32, f32) {
+pub(crate) fn chrome_for(rect: Rect, config: &NestedConfig) -> (f32, f32) {
     let scale = (rect.w.min(rect.h) / 120.0).clamp(1.0, 3.0);
     let pad = (config.child_padding * scale).clamp(config.child_padding, config.max_child_padding);
     let header =
@@ -2970,5 +3190,307 @@ mod tests {
         assert!(snapshot.tiles().iter().any(|tile| tile.depth == 1));
         assert!(snapshot.tiles().len() <= 60);
         assert_eq!(calls.len(), 10);
+    }
+
+    fn children_count(children: &HashMap<NodeId, Vec<NestedItem>>, id: NodeId) -> usize {
+        children.get(&id).map_or(0, |list| {
+            list.iter().filter(|child| child.bytes > 0).count()
+        })
+    }
+
+    #[test]
+    fn nested_preflight_skips_children_fetch_when_budget_is_small() {
+        let sample = nested_sample();
+        let key = nested_key(sample.root, 1600.0, 1200.0);
+        let config = NestedConfig {
+            max_tiles: 4,
+            ..nested_depth_config()
+        };
+
+        let mut baseline_calls = Vec::new();
+        let baseline = run_nested(
+            key,
+            &sample.items,
+            config,
+            None,
+            &sample.children,
+            &mut baseline_calls,
+        );
+        assert_eq!(baseline.tiles().len(), 2);
+        // Without the preflight the callback still ran for A before the budget
+        // check rejected its three children.
+        assert_eq!(baseline_calls, vec![sample.a]);
+
+        let mut fetch_calls = Vec::new();
+        let mut count_calls = Vec::new();
+        let mut children_of = |id: NodeId| {
+            fetch_calls.push(id);
+            sample.children.get(&id).cloned().unwrap_or_default()
+        };
+        let mut count_positive = |id: NodeId| {
+            count_calls.push(id);
+            children_count(&sample.children, id)
+        };
+        let preflighted = compute_nested_layout_with_count(
+            key,
+            &sample.items,
+            config,
+            None,
+            &mut children_of,
+            &mut count_positive,
+        );
+        assert_eq!(preflighted, baseline);
+        assert_eq!(count_calls, vec![sample.a]);
+        assert!(
+            fetch_calls.is_empty(),
+            "preflight must skip children_of: {fetch_calls:?}"
+        );
+
+        // Unknown counts disable the preflight and keep the old behavior.
+        let mut fetch_calls = Vec::new();
+        let mut children_of = |id: NodeId| {
+            fetch_calls.push(id);
+            sample.children.get(&id).cloned().unwrap_or_default()
+        };
+        let unknown = compute_nested_layout_with_count(
+            key,
+            &sample.items,
+            config,
+            None,
+            &mut children_of,
+            &mut |_| usize::MAX,
+        );
+        assert_eq!(unknown, baseline);
+        assert_eq!(fetch_calls, vec![sample.a]);
+
+        // A child count fitting in the remaining budget still fetches children.
+        let config_fit = NestedConfig {
+            max_tiles: 5,
+            ..nested_depth_config()
+        };
+        let mut baseline_calls = Vec::new();
+        let baseline_fit = run_nested(
+            key,
+            &sample.items,
+            config_fit,
+            None,
+            &sample.children,
+            &mut baseline_calls,
+        );
+        assert_eq!(baseline_fit.tiles().len(), 5);
+        assert_eq!(baseline_calls, vec![sample.a]);
+
+        let mut fetch_calls = Vec::new();
+        let mut count_calls = Vec::new();
+        let mut children_of = |id: NodeId| {
+            fetch_calls.push(id);
+            sample.children.get(&id).cloned().unwrap_or_default()
+        };
+        let mut count_positive = |id: NodeId| {
+            count_calls.push(id);
+            children_count(&sample.children, id)
+        };
+        let fitted = compute_nested_layout_with_count(
+            key,
+            &sample.items,
+            config_fit,
+            None,
+            &mut children_of,
+            &mut count_positive,
+        );
+        assert_eq!(fitted, baseline_fit);
+        assert_eq!(fetch_calls, vec![sample.a]);
+        assert_eq!(count_calls, vec![sample.a]);
+    }
+
+    #[test]
+    fn borrowed_nested_layout_matches_owned() {
+        let sample = nested_sample();
+        let key = nested_key(sample.root, 1600.0, 1200.0);
+        let borrowed: Vec<NestedItemRef<'_>> = sample
+            .items
+            .iter()
+            .map(|item| NestedItemRef {
+                id: item.id,
+                bytes: item.bytes,
+                name: &item.name,
+                is_dir: item.is_dir,
+            })
+            .collect();
+        let configs = [
+            nested_depth_config(),
+            NestedConfig {
+                max_tiles: 2,
+                ..nested_depth_config()
+            },
+            NestedConfig {
+                max_tiles: 4,
+                ..nested_depth_config()
+            },
+            NestedConfig {
+                max_tiles: 5,
+                ..nested_depth_config()
+            },
+            NestedConfig {
+                max_tiles: 5,
+                top_level_max: 1,
+                ..nested_depth_config()
+            },
+            NestedConfig {
+                max_tiles: 10,
+                max_depth: 1,
+                ..nested_depth_config()
+            },
+            NestedConfig {
+                max_tiles: 10,
+                max_depth: 0,
+                ..nested_depth_config()
+            },
+            NestedConfig {
+                max_tiles: 2000,
+                top_level_max: 1,
+                max_depth: 3,
+                ..nested_depth_config()
+            },
+        ];
+        for config in configs {
+            let mut expected_calls = Vec::new();
+            let expected = run_nested(
+                key,
+                &sample.items,
+                config,
+                Some(sample.a),
+                &sample.children,
+                &mut expected_calls,
+            );
+            for shift in 0..sample.items.len() {
+                let mut rotated: Vec<NestedItemRef<'_>> = borrowed.clone();
+                rotated.rotate_left(shift);
+                let reversed = shift % 2 == 1;
+                if reversed {
+                    rotated.reverse();
+                }
+                let mut calls = Vec::new();
+                let mut children_of = |id: NodeId| {
+                    calls.push(id);
+                    let mut list = sample.children.get(&id).cloned().unwrap_or_default();
+                    if reversed {
+                        list.reverse();
+                    }
+                    list
+                };
+                let actual = compute_nested_layout_borrowed(
+                    key,
+                    &rotated,
+                    config,
+                    Some(sample.a),
+                    &mut children_of,
+                );
+                assert_eq!(actual, expected, "config {config:?} shift {shift}");
+                assert_eq!(calls, expected_calls);
+            }
+
+            // The counting borrowed variant produces the same layout.
+            let mut calls = Vec::new();
+            let mut children_of = |id: NodeId| {
+                calls.push(id);
+                sample.children.get(&id).cloned().unwrap_or_default()
+            };
+            let counted = compute_nested_layout_borrowed_with_count(
+                key,
+                &borrowed,
+                config,
+                Some(sample.a),
+                &mut children_of,
+                &mut |id| children_count(&sample.children, id),
+            );
+            assert_eq!(counted, expected, "config {config:?}");
+        }
+    }
+
+    #[test]
+    fn borrowed_nested_layout_matches_owned_with_other_group() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let mut items = Vec::new();
+        let mut children = HashMap::new();
+        for index in 0..30u128 {
+            let name = format!("d{index:02}");
+            let bytes = 1000 - index;
+            let is_dir = index % 2 == 0;
+            let id = if is_dir {
+                tree.add_dir(root, &wide(&name))
+            } else {
+                tree.add_file(root, &wide(&name), Some(bytes as u64))
+            };
+            if is_dir {
+                let c1 = tree.add_file(id, &wide("x"), Some(60));
+                let c2 = tree.add_file(id, &wide("y"), Some(40));
+                children.insert(
+                    id,
+                    vec![
+                        NestedItem {
+                            id: c1,
+                            bytes: 60,
+                            name: wide("x"),
+                            is_dir: false,
+                        },
+                        NestedItem {
+                            id: c2,
+                            bytes: 40,
+                            name: wide("y"),
+                            is_dir: false,
+                        },
+                    ],
+                );
+            }
+            items.push(NestedItem {
+                id,
+                bytes,
+                name: wide(&name),
+                is_dir,
+            });
+        }
+        let key = nested_key(root, 1600.0, 1200.0);
+        let config = NestedConfig {
+            max_tiles: 80,
+            top_level_max: 12,
+            ..NestedConfig::default()
+        };
+        let mut calls = Vec::new();
+        let expected = run_nested(key, &items, config, None, &children, &mut calls);
+        assert!(expected.other().is_some());
+        let borrowed: Vec<NestedItemRef<'_>> = items
+            .iter()
+            .map(|item| NestedItemRef {
+                id: item.id,
+                bytes: item.bytes,
+                name: &item.name,
+                is_dir: item.is_dir,
+            })
+            .collect();
+        for shift in 0..borrowed.len() {
+            let mut rotated = borrowed.clone();
+            rotated.rotate_left(shift);
+            if shift % 2 == 1 {
+                rotated.reverse();
+            }
+            let mut calls = Vec::new();
+            let mut children_of = |id: NodeId| {
+                calls.push(id);
+                children.get(&id).cloned().unwrap_or_default()
+            };
+            let actual = compute_nested_layout_borrowed_with_count(
+                key,
+                &rotated,
+                config,
+                None,
+                &mut children_of,
+                &mut |id| children_count(&children, id),
+            );
+            assert_eq!(actual.tiles(), expected.tiles(), "shift {shift}");
+            assert_eq!(actual.other(), expected.other(), "shift {shift}");
+            assert_eq!(actual, expected, "shift {shift}");
+        }
     }
 }

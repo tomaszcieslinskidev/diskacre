@@ -40,7 +40,7 @@ pub(crate) fn verify_golden(fixture: &GoldenFixture, workers: usize) -> GoldenRe
     let session = ScanSession::start(fixture.scan_root.clone(), workers.max(1));
     session.wait();
     let shared = session.data();
-    let guard = shared.lock().unwrap_or_else(|error| error.into_inner());
+    let guard = shared.read().unwrap_or_else(|error| error.into_inner());
     let data: &ScanData = &guard;
     let tree = &data.tree;
 

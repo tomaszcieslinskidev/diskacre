@@ -9,34 +9,50 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::filter::{
     Coverage, Details, DetailsSubject, Filter, FilterDraft, FilterView, issue_details, node_details,
 };
-use crate::layout::{
-    LayoutKey, NESTED_MAX_CHILDREN, NestedConfig, NestedItem, NestedLayoutStore, NestedSnapshot,
-    NestedTile, TileId, compute_nested_layout,
+use crate::layout::{LayoutKey, NestedConfig, NestedLayoutStore, NestedSnapshot, TileId};
+use crate::scan::{
+    ScanData, ScanId, ScanPhase, ScanSession, SharedData, TerminalStatus, read_data, write_data,
 };
-use crate::scan::{ScanData, ScanId, ScanPhase, ScanSession, TerminalStatus};
 use crate::tree::{NodeId, Tree};
+use crate::view::{
+    self, Direct, Job, Map, MapRequest, Progress, RowKey, allocated_of, modified_of, node_weight,
+};
 
 pub const MAX_MAP_LEVELS: u8 = 4;
 const DEFAULT_MAP_LEVELS: u8 = 2;
 /// Minimum time between view rebuilds while a scan is still running.
 const VIEW_REFRESH_INTERVAL: Duration = Duration::from_millis(150);
-/// Below this many rows a lookup scans linearly instead of building an index.
-const ROW_LINEAR_SCAN_LIMIT: usize = 4096;
-
-fn lock_data(arc: &Arc<Mutex<ScanData>>) -> MutexGuard<'_, ScanData> {
-    arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+/// Folders with at most this many entries below them are built at once. That
+/// takes less time than handing them to another thread.
+const SMALL_FOLDER: u64 = 4096;
+/// Longest wait of the interface for a view built in the background.
+const VIEW_BUDGET: Duration = Duration::from_millis(4);
+/// Number of recently computed layouts kept for instant navigation.
+const LAYOUT_CACHE_LIMIT: usize = 6;
+/// Largest number of rows marked at once.
+const MARK_LIMIT: usize = 100_000;
+pub const ALL_DRIVES: &str = "Wszystkie dyski";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewMode {
     List,
     Map,
+    Split,
+}
+
+impl ViewMode {
+    pub fn shows_map(self) -> bool {
+        self != Self::List
+    }
+    pub fn shows_list(self) -> bool {
+        self != Self::Map
+    }
 }
 
 /// Tab order: Source, FilterName, FilterExtension, FilterMinimum, Results, Details, Issues.
@@ -100,6 +116,11 @@ pub enum FilterField {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
+    pub files: u64,
+    pub share: Option<u16>,
+    pub allocated: Option<u64>,
+    /// Unix seconds, the newest file for folders. Zero when unknown.
+    pub modified: u32,
     pub id: NodeId,
     pub name: String,
     pub is_dir: bool,
@@ -119,6 +140,7 @@ pub struct Crumb {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusView {
     pub phase_label: String,
+    pub show_result_detail: bool,
     pub detail: String,
     pub files: u64,
     pub directories: u64,
@@ -145,33 +167,41 @@ pub struct TileMeta {
     pub name: String,
     pub size_text: String,
     pub is_dir: bool,
+    pub files: u64,
 }
 
-struct RowKey {
-    id: NodeId,
-    slot: u32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortColumn {
+    #[default]
+    Size,
+    Name,
+    Files,
+    Allocated,
+    Modified,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowOrder {
+    pub column: SortColumn,
+    pub ascending: bool,
+}
+
 struct VisibleRows {
     start: usize,
     rows: Rc<Vec<Row>>,
 }
 impl ViewCache {
-    /// Row position of `id` in the current view. Small lists are scanned
-    /// linearly; large lists build the index lazily on the first lookup.
+    /// Row position of `id` in the current view. Rows take eight bytes each, so
+    /// even a long list is scanned faster than an index could be built.
     fn index_of(&self, id: NodeId) -> Option<usize> {
-        if self.rows.len() <= ROW_LINEAR_SCAN_LIMIT {
-            return self.rows.iter().position(|row| row.id == id);
+        if let Some((known, index)) = self.lookup.get()
+            && known == id
+        {
+            return index;
         }
-        self.row_index
-            .get_or_init(|| {
-                let mut index = HashMap::with_capacity(self.rows.len());
-                for (position, row) in self.rows.iter().enumerate() {
-                    index.insert(row.id, position as u32);
-                }
-                index
-            })
-            .get(&id)
-            .map(|&position| position as usize)
+        let index = self.rows.iter().position(|row| row.id == id);
+        self.lookup.set(Some((id, index)));
+        index
     }
 }
 
@@ -191,16 +221,35 @@ struct ViewCache {
     data_revision: u64,
     folder: Option<NodeId>,
     filter_revision: u64,
+    order: RowOrder,
     has_data: bool,
-    rows: Vec<RowKey>,
+    /// Older rows, or none, shown while the right ones are being built.
+    provisional: bool,
+    rows: Rc<Vec<RowKey>>,
     visible: RefCell<Option<VisibleRows>>,
-    row_index: std::cell::OnceCell<HashMap<NodeId, u32>>,
-    view: Rc<FilterView>,
+    /// Result of the last search for a row.
+    lookup: Cell<Option<(NodeId, Option<usize>)>>,
+    view: Arc<FilterView>,
     coverage: Rc<Coverage>,
     breadcrumb: Rc<Vec<Crumb>>,
     path_text: String,
-    issues: Rc<Vec<IssueRow>>,
     status: Rc<StatusView>,
+}
+
+/// What a list built in the background depends on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListKey {
+    generation: ScanId,
+    folder: NodeId,
+    filter_revision: u64,
+    order: RowOrder,
+    /// Data revision, except while a scan runs. Then any revision will do.
+    revision: Option<u64>,
+}
+
+struct BuiltList {
+    view: Arc<FilterView>,
+    rows: Vec<RowKey>,
 }
 
 /// Cached details panel projection and explorer availability for one key.
@@ -328,6 +377,13 @@ enum SourceMode {
     Roots(Vec<PathBuf>),
 }
 
+/// A recently computed layout kept for instant folder navigation.
+struct CachedLayout {
+    key: LayoutKey,
+    snapshot: NestedSnapshot,
+    meta: HashMap<NodeId, TileMeta>,
+}
+
 pub struct AppModel {
     #[cfg(feature = "gui")]
     pub(crate) ram: Option<crate::ram::Logger>,
@@ -340,12 +396,19 @@ pub struct AppModel {
     source_mode: SourceMode,
     root: Option<PathBuf>,
     session: Option<ScanSession>,
-    data: Option<Arc<Mutex<ScanData>>>,
+    data: Option<Arc<SharedData>>,
     generation: Option<ScanId>,
     idle_generation: ScanId,
     folder: Option<NodeId>,
     selection: Option<Selection>,
     selection_index: Option<usize>,
+    marked: std::collections::BTreeSet<NodeId>,
+    marked_bytes: u128,
+    mark_anchor: Option<NodeId>,
+    refresh: Option<(NodeId, crate::scan::BranchRefresh)>,
+    structure: u64,
+    by_allocation: bool,
+    layout_ms: Option<f64>,
     view_mode: ViewMode,
     history_back: Vec<Location>,
     history_forward: Vec<Location>,
@@ -360,12 +423,29 @@ pub struct AppModel {
     layout_config: NestedConfig,
     layout: NestedLayoutStore,
     layout_meta: HashMap<NodeId, TileMeta>,
+    layout_cache: Vec<CachedLayout>,
     last_seen_revision: u64,
     pinned_revision: Cell<u64>,
     last_view_refresh: Option<Instant>,
     view_filter_revision: u64,
     last_viewport: Option<(f32, f32, f32)>,
+    row_order: RowOrder,
     view_cache: RefCell<Option<Rc<ViewCache>>>,
+    /// Large views are built on other threads. Off in tests and tools.
+    background: bool,
+    /// Longest wait for a background build within one frame.
+    view_budget: Duration,
+    list_job: RefCell<Option<Job<ListKey, BuiltList>>>,
+    map_job: Option<Job<(LayoutKey, u64), Map>>,
+    /// Folder whose filter changed while its list was being built. A selection
+    /// that the new list hides must not survive then.
+    filtered_folder: Option<NodeId>,
+    /// Counts changes of map options that are not part of [`LayoutKey`].
+    map_options: u64,
+    /// Value of `map_options` for the visible map.
+    layout_options: u64,
+    /// Changes with every map shown.
+    map_version: u64,
     details_cache: RefCell<Option<DetailsCache>>,
     issue_rows_cache: RefCell<Option<IssueRowsCache>>,
 }
@@ -390,6 +470,13 @@ impl AppModel {
             folder: None,
             selection: None,
             selection_index: None,
+            marked: Default::default(),
+            marked_bytes: 0,
+            mark_anchor: None,
+            refresh: None,
+            structure: 0,
+            by_allocation: false,
+            layout_ms: None,
             view_mode: ViewMode::List,
             history_back: Vec::new(),
             history_forward: Vec::new(),
@@ -410,12 +497,22 @@ impl AppModel {
             },
             layout: NestedLayoutStore::new(),
             layout_meta: HashMap::new(),
+            layout_cache: Vec::new(),
             last_seen_revision: 0,
             pinned_revision: Cell::new(0),
             last_view_refresh: None,
             view_filter_revision: 0,
             last_viewport: None,
+            row_order: RowOrder::default(),
             view_cache: RefCell::new(None),
+            background: false,
+            view_budget: VIEW_BUDGET,
+            list_job: RefCell::new(None),
+            map_job: None,
+            filtered_folder: None,
+            map_options: 0,
+            layout_options: 0,
+            map_version: 0,
             details_cache: RefCell::new(None),
             issue_rows_cache: RefCell::new(None),
         }
@@ -439,6 +536,22 @@ impl AppModel {
     }
 
     pub fn start_scan(&mut self) -> bool {
+        self.start_path(false)
+    }
+
+    pub(crate) fn start_mft(&mut self) -> bool {
+        if crate::scan::volume_root(Path::new(self.source_input.trim())).is_none() {
+            self.message = Some("Wybierz cały dysk NTFS, aby przeskanować MFT.".into());
+            return false;
+        }
+        if !crate::mft::is_elevated() {
+            self.message=Some("Skan MFT wymaga uruchomienia aplikacji jako administrator. Zwykły skan działa bez tych uprawnień.".into());
+            return false;
+        }
+        self.start_path(true)
+    }
+
+    fn start_path(&mut self, mft: bool) -> bool {
         let trimmed = self.source_input.trim();
         if trimmed.is_empty() {
             self.message = Some("Podaj ścieżkę folderu lub dysku do przeskanowania.".into());
@@ -448,21 +561,23 @@ impl AppModel {
             return false;
         }
         let root = std::path::absolute(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
-        let session = ScanSession::start(root.clone(), self.workers);
+        self.discard_result();
+        let session = ScanSession::start_one(root.clone(), self.workers, mft);
         let data = session.data();
         let generation = session.generation();
-        let root_id = lock_data(&data).tree.root();
+        let root_id = read_data(&data).tree.root();
         self.root = Some(root);
         self.session = Some(session);
         #[cfg(feature = "gui")]
         if let Some(log) = &self.ram {
-            log.attach(&mut lock_data(&data));
+            log.attach(&mut write_data(&data));
         }
         self.data = Some(data);
         self.generation = Some(generation);
         self.folder = Some(root_id);
         self.selection = None;
         self.selection_index = None;
+        self.clear_marks();
         self.history_back.clear();
         self.history_forward.clear();
         self.message = None;
@@ -472,11 +587,27 @@ impl AppModel {
         self.view_filter_revision = self.filter_revision;
         self.layout.clear();
         self.layout_meta.clear();
+        self.layout_cache.clear();
         self.issues_open = false;
         self.focus = Focus::Results;
         self.source_mode = SourceMode::Path;
         *self.issue_rows_cache.borrow_mut() = None;
         true
+    }
+
+    /// Frees the previous result on another thread. Returning a gigabyte of
+    /// memory to the system would stall the window.
+    fn discard_result(&mut self) {
+        self.cancel_refresh();
+        self.refresh = None;
+        self.list_job.get_mut().take();
+        self.map_job = None;
+        let old = (self.session.take(), self.data.take());
+        if old.1.is_some() {
+            let _ = std::thread::Builder::new()
+                .name("disk-free".into())
+                .spawn(move || drop(old));
+        }
     }
 
     pub fn start_all_drives(&mut self) -> bool {
@@ -495,21 +626,23 @@ impl AppModel {
         if self.is_scanning() {
             return false;
         }
+        self.discard_result();
         let session = ScanSession::start_roots(roots.clone(), self.workers);
         let data = session.data();
         let generation = session.generation();
-        let root_id = lock_data(&data).tree.root();
+        let root_id = read_data(&data).tree.root();
         self.root = Some(PathBuf::new());
         self.session = Some(session);
         #[cfg(feature = "gui")]
         if let Some(log) = &self.ram {
-            log.attach(&mut lock_data(&data));
+            log.attach(&mut write_data(&data));
         }
         self.data = Some(data);
         self.generation = Some(generation);
         self.folder = Some(root_id);
         self.selection = None;
         self.selection_index = None;
+        self.clear_marks();
         self.history_back.clear();
         self.history_forward.clear();
         self.message = None;
@@ -519,6 +652,7 @@ impl AppModel {
         self.view_filter_revision = self.filter_revision;
         self.layout.clear();
         self.layout_meta.clear();
+        self.layout_cache.clear();
         self.issues_open = false;
         self.focus = Focus::Results;
         self.source_mode = SourceMode::Roots(roots);
@@ -535,6 +669,12 @@ impl AppModel {
             return false;
         }
         match self.source_mode.clone() {
+            SourceMode::Path
+                if self.data.as_ref().is_some_and(|d| read_data(d).mft)
+                    && self.root.as_deref() == Some(Path::new(self.source_input.trim())) =>
+            {
+                self.start_mft()
+            }
             SourceMode::Path => self.start_scan(),
             SourceMode::Roots(roots) => self.start_roots(roots),
         }
@@ -563,15 +703,57 @@ impl AppModel {
             std::thread::sleep(Duration::from_millis(2));
         }
         self.poll();
+        while self.building() {
+            std::thread::sleep(Duration::from_millis(1));
+            self.poll();
+        }
+    }
+
+    /// Lets large views be built on other threads. The owner has to call
+    /// [`AppModel::poll`] while [`AppModel::building`] is true.
+    pub fn build_in_background(&mut self) {
+        self.background = true;
+    }
+
+    /// Whether the visible rows are only a stand-in.
+    pub fn loading_list(&self) -> bool {
+        self.view_cache().provisional
+    }
+
+    /// Whether a part of the view is still being built.
+    pub fn building(&self) -> bool {
+        self.list_job.borrow().is_some() || self.map_job.is_some()
     }
 
     pub fn poll(&mut self) -> bool {
+        let refreshed = self.poll_refresh();
+        let built = self.poll_jobs();
+        self.poll_scan() || refreshed || built
+    }
+
+    fn poll_scan(&mut self) -> bool {
         let Some(arc) = self.data.clone() else {
             return false;
         };
-        let (revision, phase, generation) = {
-            let data = lock_data(&arc);
-            (data.revision, data.phase, data.generation)
+        let first = self.last_view_refresh.is_none() && {
+            let data = read_data(&arc);
+            data.phase == ScanPhase::Scanning
+                && !data.mft
+                && data.known_bytes > 0
+                && data.tree.total(data.tree.root()).known_bytes == Some(0)
+        };
+        if first {
+            write_data(&arc).tree.finalize();
+        }
+        let (revision, phase, generation, ready) = {
+            let data = read_data(&arc);
+            let root = data.tree.root();
+            (
+                data.revision,
+                data.phase,
+                data.generation,
+                data.tree.total(root).known_bytes != Some(0),
+            )
         };
         let revision_changed = revision != self.last_seen_revision;
         if !revision_changed && self.pinned_revision.get() == revision {
@@ -589,8 +771,21 @@ impl AppModel {
             // A batch arrived but the view stays pinned to the last refresh.
             return revision_changed;
         }
+        if self.background
+            && self.generation == Some(generation)
+            && self.view_filter_revision == self.filter_revision
+            && let Some(folder) = self.folder
+            && self.shows(generation, folder)
+        {
+            // Keep showing the previous state until the new one is complete.
+            if self.list_job.borrow().is_none() {
+                self.start_list(&arc, folder, None);
+                self.last_view_refresh = Some(Instant::now());
+            }
+            return revision_changed;
+        }
         self.pinned_revision.set(revision);
-        self.last_view_refresh = Some(Instant::now());
+        self.last_view_refresh = (ready || phase != ScanPhase::Scanning).then(Instant::now);
         self.view_filter_revision = self.filter_revision;
         self.layout_meta.clear();
         self.reconcile(true);
@@ -607,7 +802,7 @@ impl AppModel {
             return false;
         }
         match &self.data {
-            Some(arc) => !lock_data(arc).phase.is_terminal(),
+            Some(arc) => !read_data(arc).phase.is_terminal(),
             None => false,
         }
     }
@@ -617,7 +812,7 @@ impl AppModel {
             return false;
         }
         match &self.data {
-            Some(arc) => lock_data(arc).phase == ScanPhase::Scanning,
+            Some(arc) => read_data(arc).phase == ScanPhase::Scanning,
             None => false,
         }
     }
@@ -625,7 +820,7 @@ impl AppModel {
     /// Elapsed scan time as display text, computed on demand for the UI.
     pub fn elapsed_text(&self) -> Option<String> {
         let arc = self.data.as_ref()?;
-        let data = lock_data(arc);
+        let data = read_data(arc);
         if data.phase.is_terminal() {
             data.elapsed_ms.map(format_elapsed_ms)
         } else {
@@ -633,12 +828,33 @@ impl AppModel {
         }
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn gui_metrics(&self, first: Option<Instant>) -> Option<serde_json::Value> {
+        let data = read_data(self.data.as_ref()?);
+        let m = crate::profile::current_memory();
+        Some(
+            serde_json::json!({"backend":if data.mft {"MFT"}else{"Win32"},"elapsed_ms":data.elapsed_ms?,
+            "first_paint_ms":first.map(|t|t.saturating_duration_since(data.started).as_secs_f64()*1000.0),
+            "files":data.files,"dirs":data.directories,"bytes":data.known_bytes,"phase":format!("{:?}",data.phase),
+            "peak_ws":m.peak_working_set_bytes,"end_ws":m.working_set_bytes,"private":m.private_bytes}),
+        )
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn mft_progress(&self) -> Option<u8> {
+        let data = read_data(self.data.as_ref()?);
+        (data.mft && data.phase == ScanPhase::Scanning).then_some(data.mft_progress)
+    }
+
     pub fn status_view(&self) -> Rc<StatusView> {
         Rc::clone(&self.view_cache().status)
     }
 
     pub fn issue_rows(&self) -> Rc<Vec<IssueRow>> {
-        Rc::clone(&self.view_cache().issues)
+        match &self.data {
+            Some(arc) => self.issue_rows_from(&read_data(arc)),
+            None => Rc::default(),
+        }
     }
 
     pub fn issue_count(&self) -> usize {
@@ -664,7 +880,7 @@ impl AppModel {
     pub fn toggle_view(&mut self) {
         self.view_mode = match self.view_mode {
             ViewMode::List => ViewMode::Map,
-            ViewMode::Map => ViewMode::List,
+            ViewMode::Map | ViewMode::Split => ViewMode::List,
         };
     }
 
@@ -679,7 +895,33 @@ impl AppModel {
         self.selection
     }
 
+    pub fn row_order(&self) -> RowOrder {
+        self.row_order
+    }
+    pub fn sort_rows(&mut self, column: SortColumn) {
+        let ascending = if self.row_order.column == column {
+            !self.row_order.ascending
+        } else {
+            column == SortColumn::Name
+        };
+        self.row_order = RowOrder { column, ascending };
+        // Reuse the filter result. Only the ordering and position-dependent
+        // caches change when the user clicks a column.
+        self.reconcile(true);
+    }
+    pub fn select_visible_row(&mut self, index: usize, id: NodeId) -> bool {
+        self.clear_marks();
+        self.pin_current_revision();
+        let cache = self.view_cache();
+        if cache.rows.get(index).is_some_and(|row| row.id == id) {
+            self.focus = Focus::Results;
+            self.select_row_index(&cache.rows, index);
+            return true;
+        }
+        self.select_node(id)
+    }
     pub fn select_node(&mut self, id: NodeId) -> bool {
+        self.clear_marks();
         self.pin_current_revision();
         let cache = self.view_cache();
         if let Some(index) = cache.rows.iter().position(|row| row.id == id) {
@@ -693,7 +935,7 @@ impl AppModel {
             let Some(arc) = &self.data else {
                 return false;
             };
-            let data = lock_data(arc);
+            let data = read_data(arc);
             data.phase != ScanPhase::RootFailed
                 && self
                     .folder
@@ -713,7 +955,7 @@ impl AppModel {
         self.pin_current_revision();
         let valid = match &self.data {
             Some(arc) => {
-                let data = lock_data(arc);
+                let data = read_data(arc);
                 data.phase != ScanPhase::RootFailed && index < data.issues.len()
             }
             None => false,
@@ -740,7 +982,7 @@ impl AppModel {
             return false;
         };
         let is_dir = {
-            let data = lock_data(&arc);
+            let data = read_data(&arc);
             if data.phase == ScanPhase::RootFailed {
                 return false;
             }
@@ -773,7 +1015,7 @@ impl AppModel {
             let Some(arc) = self.data.as_ref() else {
                 return false;
             };
-            let data = lock_data(arc);
+            let data = read_data(arc);
             if data.phase == ScanPhase::RootFailed {
                 return false;
             }
@@ -808,7 +1050,7 @@ impl AppModel {
             let Some(folder) = self.folder else {
                 return false;
             };
-            let data = lock_data(arc);
+            let data = read_data(arc);
             if data.phase == ScanPhase::RootFailed {
                 return false;
             }
@@ -848,7 +1090,7 @@ impl AppModel {
     pub fn explorer_target(&self) -> Option<PathBuf> {
         let arc = self.data.as_ref()?;
         let root = self.root.as_ref()?;
-        let data = lock_data(arc);
+        let data = read_data(arc);
         if data.phase == ScanPhase::RootFailed {
             return None;
         }
@@ -864,6 +1106,15 @@ impl AppModel {
     }
 
     pub fn show_in_explorer(&mut self) -> bool {
+        // A selected entry is highlighted in its folder. Without a selection
+        // the current folder itself is opened.
+        #[cfg(feature = "gui")]
+        if self.selection.is_some() {
+            return self.show_in_explorer_with(|path| match path.parent() {
+                Some(_) => crate::windows::select_in_explorer(path),
+                None => explorer_command(path).spawn().map(|_| ()),
+            });
+        }
         self.show_in_explorer_with(|path| explorer_command(path).spawn().map(|_| ()))
     }
 
@@ -899,7 +1150,7 @@ impl AppModel {
         let target = (|| {
             let arc = self.data.as_ref()?;
             let root = self.root.as_ref()?;
-            let data = lock_data(arc);
+            let data = read_data(arc);
             if data.phase == ScanPhase::RootFailed
                 || !data.tree.contains(id)
                 || data.tree.is_dir(id)
@@ -932,7 +1183,7 @@ impl AppModel {
     pub(crate) fn toggle_ram(&mut self) {
         if let Some(log) = self.ram.take() {
             if let Some(data) = &self.data {
-                lock_data(data).ram = None;
+                write_data(data).ram = None;
             }
             self.ram_label = "RAM".into();
             if let Err(e) = log.finish() {
@@ -951,7 +1202,7 @@ impl AppModel {
         match crate::ram::Logger::start(&path) {
             Ok(log) => {
                 if let Some(data) = &self.data {
-                    log.attach(&mut lock_data(data));
+                    log.attach(&mut write_data(data));
                 }
                 self.ram_path = Some(path);
                 self.ram_label = "● RAM".into();
@@ -983,7 +1234,7 @@ impl AppModel {
         let scan = self
             .data
             .as_ref()
-            .map(|d| lock_data(d).memory())
+            .map(|d| read_data(d).memory())
             .unwrap_or_default();
         if let Some(c) = self.view_cache.borrow().as_ref() {
             v.rows = c.rows.len();
@@ -999,16 +1250,20 @@ impl AppModel {
                         })
                         .sum::<usize>();
             }
-            v.index = c
-                .row_index
-                .get()
-                .map_or(0, |m| m.capacity() * size_of::<(NodeId, u32)>());
             v.filters = c.view.matched.capacity() * size_of::<crate::filter::FilterMatch>()
                 + c.view.unresolved.capacity() * size_of::<NodeId>();
         }
         v.map += self.layout_meta.capacity() * size_of::<(NodeId, TileMeta)>()
-            + self.layout.current().map_or(0, |s| size_of_val(s.tiles()));
-        let event = if self.view_mode == ViewMode::Map {
+            + self.layout.current().map_or(0, |s| size_of_val(s.tiles()))
+            + self
+                .layout_cache
+                .iter()
+                .map(|entry| {
+                    size_of_val(entry.snapshot.tiles())
+                        + entry.meta.capacity() * size_of::<(NodeId, TileMeta)>()
+                })
+                .sum::<usize>();
+        let event = if self.view_mode.shows_map() {
             "map"
         } else {
             "list"
@@ -1042,7 +1297,7 @@ impl AppModel {
         }
         let mut rows = Vec::with_capacity(end - start);
         if let Some(arc) = &self.data {
-            let data = lock_data(arc);
+            let data = read_data(arc);
             for key in &cache.rows[start..end] {
                 let id = key.id;
                 let entry = cache.view.matched.get(key.slot as usize);
@@ -1054,7 +1309,17 @@ impl AppModel {
                 } else {
                     normalized_extension(&name)
                 };
+                let stats = data.tree.dir_stats(id);
                 rows.push(Row {
+                    files: stats.map_or(1, |s| s.files),
+                    allocated: allocated_of(&data.tree, id),
+                    modified: modified_of(&data.tree, id),
+                    share: bytes
+                        .zip(cache.view.matched_known_bytes)
+                        .filter(|&(_, total)| total > 0)
+                        .map(|(n, total)| {
+                            ((n as u128 * 1000 + total as u128 / 2) / total as u128) as u16
+                        }),
                     id,
                     name,
                     is_dir,
@@ -1100,6 +1365,7 @@ impl AppModel {
     }
 
     pub fn set_filter_field(&mut self, field: FilterField, value: &str) {
+        self.clear_marks();
         match field {
             FilterField::Name => self.filter_draft.name = value.to_string(),
             FilterField::Extension => self.filter_draft.extension = value.to_string(),
@@ -1112,7 +1378,7 @@ impl AppModel {
                     self.filter = new_filter;
                     self.filter_revision += 1;
                     filter_changed = true;
-                    self.layout_meta.clear();
+                    self.forget_tiles();
                 }
                 self.filter_error = None;
             }
@@ -1125,20 +1391,21 @@ impl AppModel {
     }
 
     pub fn clear_filter(&mut self) {
+        self.clear_marks();
         self.filter_draft = FilterDraft::default();
         let was_active = !self.filter.is_empty();
         self.filter = Filter::default();
         self.filter_error = None;
         if was_active {
             self.filter_revision += 1;
-            self.layout_meta.clear();
+            self.forget_tiles();
         }
         self.pin_current_revision();
         self.reconcile(!was_active);
     }
 
-    pub fn filter_view(&self) -> Rc<FilterView> {
-        Rc::clone(&self.view_cache().view)
+    pub fn filter_view(&self) -> Arc<FilterView> {
+        Arc::clone(&self.view_cache().view)
     }
 
     pub fn coverage(&self) -> Rc<Coverage> {
@@ -1174,7 +1441,7 @@ impl AppModel {
             return (cache.details.clone(), cache.can_explore);
         }
         let (generation, phase) = {
-            let data = lock_data(arc);
+            let data = read_data(arc);
             (data.generation, data.phase)
         };
         let cache = if phase == ScanPhase::RootFailed {
@@ -1191,7 +1458,7 @@ impl AppModel {
             let view = self.view_cache().view.clone();
             let data_revision = self.pinned_revision.get();
             let denominator = view.share_denominator();
-            let data = lock_data(arc);
+            let data = read_data(arc);
             let folder = self.folder.unwrap_or_else(|| data.tree.root());
             let mut details = match self.selection {
                 Some(Selection::Node(id)) => Some(node_details(&data.tree, root, id, denominator)),
@@ -1275,6 +1542,11 @@ impl AppModel {
 
     // --- T11/T12: map
 
+    pub fn map_header_height(&self, rect: crate::layout::Rect) -> f32 {
+        let (padding, header) = crate::layout::chrome_for(rect, &self.layout_config);
+        padding + header
+    }
+
     // The first visible level has depth zero in the layout engine.
     pub fn map_levels(&self) -> u8 {
         self.layout_config.max_depth + 1
@@ -1292,8 +1564,31 @@ impl AppModel {
             return;
         }
         self.layout_config = config;
-        self.layout.clear();
-        self.layout_meta.clear();
+        self.outdate_map();
+    }
+
+    /// Drops tile texts of an outdated map, unless it stays visible.
+    fn forget_tiles(&mut self) {
+        if !self.background {
+            self.layout_meta.clear();
+        }
+    }
+
+    /// Forgets maps drawn with other options. With background builds the old map
+    /// stays visible until the new one is ready.
+    fn outdate_map(&mut self) {
+        self.map_options += 1;
+        self.map_job = None;
+        self.layout_cache.clear();
+        if !self.background {
+            self.layout.clear();
+            self.layout_meta.clear();
+        }
+    }
+
+    /// Whether the visible map answers `key` with the current options.
+    fn layout_fits(&self, key: &LayoutKey) -> bool {
+        self.layout.is_current(key) && self.layout_options == self.map_options
     }
 
     pub fn ensure_layout(&mut self, width: f32, height: f32, scale: f32) -> Option<LayoutKey> {
@@ -1313,116 +1608,168 @@ impl AppModel {
         // Fast path: a snapshot matching the model fields answers the render
         // request without locking the scan data. Built layouts never exist for
         // RootFailed scans, so a hit here also rules out RootFailed.
-        if self.layout.is_current(&initial_key) {
+        if self.layout_fits(&initial_key) {
+            return Some(initial_key);
+        }
+        if self.restore_cached_layout(initial_key) {
             return Some(initial_key);
         }
         let cache = self.view_cache();
-        let cached_has_data = cache.has_data;
-        let cached_generation = cache.generation;
-        let cached_data_revision = cache.data_revision;
-        let cached_folder = cache.folder;
-        let cached_filter_revision = cache.filter_revision;
-        let cached_view = Rc::clone(&cache.view);
-        let data = lock_data(&arc);
-        if data.phase == ScanPhase::RootFailed {
-            return None;
-        }
-        let pinned_revision = self.pinned_revision.get();
+        // Building the list may have moved the view to a newer revision.
         let key = LayoutKey::new(
-            data.generation,
-            pinned_revision,
+            generation,
+            self.pinned_revision.get(),
             folder,
             self.filter_revision,
             width,
             height,
             scale,
         );
-        if key != initial_key && self.layout.is_current(&key) {
-            return Some(key);
+        if key != initial_key {
+            if self.layout_fits(&key) {
+                return Some(key);
+            }
+            if self.restore_cached_layout(key) {
+                return Some(key);
+            }
         }
-        let fresh_view;
-        let view: &FilterView = if cached_has_data
-            && cached_generation == data.generation
-            && cached_data_revision == pinned_revision
-            && cached_folder == Some(folder)
-            && cached_filter_revision == self.filter_revision
-        {
-            &cached_view
-        } else {
-            fresh_view = self.filter_view_from(&data, key.folder);
-            &fresh_view
+        let (failed, large, revision) = {
+            let data = read_data(&arc);
+            let failed = data.phase == ScanPhase::RootFailed;
+            (failed, is_large(&data.tree, folder), data.revision)
         };
-        let items: Vec<NestedItem> = view
-            .matched
-            .iter()
-            .filter_map(|entry| {
-                let bytes = entry.bytes?;
-                if bytes == 0 {
-                    return None;
+        if failed {
+            return None;
+        }
+        let request = MapRequest {
+            key,
+            config: self.layout_config,
+            by_allocation: self.by_allocation,
+            filter: self.filter.clone(),
+            selected: self.selected_node(),
+        };
+        if self.background && (cache.provisional || large) {
+            let old = self
+                .layout
+                .current()
+                .map(NestedSnapshot::key)
+                .filter(|old| old.generation == generation && old.folder == folder);
+            if cache.provisional {
+                return old;
+            }
+            let wanted = (key, self.map_options);
+            // Newer data for the map on screen can come one frame later.
+            let refresh = self.layout_options == self.map_options
+                && old.is_some_and(|old| {
+                    let data_revision = key.data_revision;
+                    LayoutKey {
+                        data_revision,
+                        ..old
+                    } == key
+                });
+            let budget = if refresh {
+                Duration::ZERO
+            } else {
+                self.view_budget
+            };
+            if self.map_job.as_ref().is_none_or(|job| job.key != wanted) {
+                let view = Arc::clone(&cache.view);
+                self.map_job = Some(Job::start(
+                    wanted,
+                    Arc::clone(&arc),
+                    revision,
+                    move |access| view::build_map(access, &view, &request),
+                ));
+                let progress = self.map_job.as_ref().expect("just started").wait(budget);
+                if let Progress::Ready(map) = progress {
+                    self.map_job = None;
+                    self.show_map(map);
+                    return Some(key);
                 }
-                Some(nested_item(&data.tree, entry.id, bytes))
-            })
-            .collect();
+            }
+            return old;
+        }
+        let map = view::build_map(&Direct(&read_data(&arc)), &cache.view, &request)?;
+        self.show_map(map);
+        Some(key)
+    }
+
+    /// Identifies the visible map for caches derived from it.
+    pub fn map_version(&self) -> u64 {
+        self.map_version
+    }
+
+    fn selected_node(&self) -> Option<NodeId> {
+        match self.selection {
+            Some(Selection::Node(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn show_map(&mut self, map: Map) {
+        let Map {
+            key,
+            snapshot,
+            meta,
+            ms,
+        } = map;
+        if self.layout.publish(&key, snapshot) {
+            // The selection may have moved while the map was being built.
+            self.layout.set_selected(&key, self.selected_node());
+            self.layout_options = self.map_options;
+            self.map_version += 1;
+            self.layout_meta = meta;
+            self.layout_ms = Some(ms);
+            self.cache_current_layout(key);
+        }
+    }
+
+    /// Makes a previously computed layout for `key` current again, applying the
+    /// model selection. Returns false when the recent-layout cache has no copy.
+    fn restore_cached_layout(&mut self, key: LayoutKey) -> bool {
+        let Some(index) = self.layout_cache.iter().position(|entry| entry.key == key) else {
+            return false;
+        };
+        let entry = self.layout_cache.remove(index);
         let selected = match self.selection {
             Some(Selection::Node(id)) => Some(id),
             _ => None,
         };
-        let snapshot = {
-            let tree = &data.tree;
-            let generation = data.generation;
-            let revision = pinned_revision;
-            let mut children_of = |dir: NodeId| -> Vec<NestedItem> {
-                // The unfiltered map needs only ids and weights until the cap is applied.
-                // Avoid decoding and copying every name in very large directories.
-                let mut matched: Vec<(NodeId, u64)> = if self.filter.is_empty() {
-                    tree.children(dir)
-                        .filter_map(|id| {
-                            let bytes = if tree.is_dir(id) {
-                                tree.total(id).known_bytes
-                            } else {
-                                tree.file_bytes(id)
-                            }?;
-                            (bytes > 0).then_some((id, bytes))
-                        })
-                        .collect()
-                } else {
-                    self.filter
-                        .evaluate_tree(generation, revision, self.filter_revision, tree, dir)
-                        .matched
-                        .iter()
-                        .filter_map(|entry| {
-                            let bytes = entry.bytes?;
-                            (bytes > 0).then_some((entry.id, bytes))
-                        })
-                        .collect()
-                };
-                if matched.len() > NESTED_MAX_CHILDREN {
-                    matched.select_nth_unstable_by(NESTED_MAX_CHILDREN - 1, |a, b| {
-                        b.1.cmp(&a.1)
-                            .then_with(|| tree.name(a.0).cmp(tree.name(b.0)))
-                            .then_with(|| a.0.cmp(&b.0))
-                    });
-                    matched.truncate(NESTED_MAX_CHILDREN);
-                }
-                matched
-                    .into_iter()
-                    .map(|(id, bytes)| NestedItem {
-                        id,
-                        bytes: u128::from(bytes),
-                        name: tree.name(id).to_vec(),
-                        is_dir: tree.is_dir(id),
-                    })
-                    .collect()
-            };
-            compute_nested_layout(key, &items, self.layout_config, selected, &mut children_of)
-        };
-        if self.layout.publish(&key, snapshot) {
-            let total = view.share_denominator();
-            if let Some(snapshot) = self.layout.current() {
-                self.layout_meta = build_layout_meta(&data.tree, snapshot.tiles(), total);
-            }
+        let snapshot = entry.snapshot.with_selected(selected);
+        if !self.layout.publish(&key, snapshot) {
+            return false;
         }
-        Some(key)
+        self.layout_meta = entry.meta.clone();
+        self.layout_options = self.map_options;
+        self.map_version += 1;
+        self.layout_cache.push(entry);
+        true
+    }
+
+    /// Stores the current layout in the recent-layout cache. Entries for other
+    /// revisions, filters or viewports are dropped and the oldest are evicted.
+    fn cache_current_layout(&mut self, key: LayoutKey) {
+        let Some(snapshot) = self.layout.current() else {
+            return;
+        };
+        let cached = CachedLayout {
+            key,
+            snapshot: snapshot.clone(),
+            meta: self.layout_meta.clone(),
+        };
+        self.layout_cache.retain(|entry| {
+            entry.key != key
+                && entry.key.generation == key.generation
+                && entry.key.data_revision == key.data_revision
+                && entry.key.filter_revision == key.filter_revision
+                && entry.key.width_bits == key.width_bits
+                && entry.key.height_bits == key.height_bits
+                && entry.key.scale_bits == key.scale_bits
+        });
+        self.layout_cache.push(cached);
+        while self.layout_cache.len() > LAYOUT_CACHE_LIMIT {
+            self.layout_cache.remove(0);
+        }
     }
 
     pub fn layout(&self) -> Option<&NestedSnapshot> {
@@ -1447,7 +1794,7 @@ impl AppModel {
         );
         // Only a current snapshot can be hit-tested or have its selection
         // updated; RootFailed scans never publish a layout.
-        self.layout.is_current(&key).then_some(key)
+        self.layout_fits(&key).then_some(key)
     }
 
     /// Hit-test the current layout without changing the selection.
@@ -1472,7 +1819,10 @@ impl AppModel {
                 }
             }
             TileId::Other => {
-                self.set_view_mode(ViewMode::List);
+                if self.view_mode == ViewMode::Map {
+                    self.set_view_mode(ViewMode::List);
+                }
+                self.clear_marks();
                 self.focus = Focus::Results;
                 self.selection = None;
                 self.selection_index = None;
@@ -1483,13 +1833,13 @@ impl AppModel {
     }
 
     #[cfg(feature = "gui")]
-    pub(crate) fn metadata_source(&self) -> Option<(Arc<Mutex<ScanData>>, PathBuf)> {
+    pub(crate) fn metadata_source(&self) -> Option<(Arc<SharedData>, PathBuf)> {
         Some((self.data.clone()?, self.root.clone()?))
     }
 
     pub fn node_name(&self, id: NodeId) -> Option<String> {
         let arc = self.data.as_ref()?;
-        let data = lock_data(arc);
+        let data = read_data(arc);
         if data.phase == ScanPhase::RootFailed {
             return None;
         }
@@ -1501,7 +1851,7 @@ impl AppModel {
 
     pub fn node_is_dir(&self, id: NodeId) -> Option<bool> {
         let arc = self.data.as_ref()?;
-        let data = lock_data(arc);
+        let data = read_data(arc);
         if data.phase == ScanPhase::RootFailed {
             return None;
         }
@@ -1515,11 +1865,11 @@ impl AppModel {
         let Some(arc) = &self.data else {
             return String::new();
         };
-        let data = lock_data(arc);
+        let data = read_data(arc);
         if data.phase == ScanPhase::RootFailed {
             return String::new();
         }
-        node_size_text_for(&data.tree, id)
+        view::node_size_text(&data.tree, id)
     }
 
     // --- T15: panels, focus, keyboard
@@ -1628,6 +1978,7 @@ impl AppModel {
         }
     }
 
+    #[allow(dead_code)] // Part of the AppModel API used by tests and tools.
     pub fn select_next(&mut self) -> bool {
         self.pin_current_revision();
         self.focus = Focus::Results;
@@ -1647,6 +1998,7 @@ impl AppModel {
         self.select_row_index(rows, index)
     }
 
+    #[allow(dead_code)] // Part of the AppModel API used by tests and tools.
     pub fn select_prev(&mut self) -> bool {
         self.pin_current_revision();
         self.focus = Focus::Results;
@@ -1678,32 +2030,513 @@ impl AppModel {
         self.go_up()
     }
 
+    // --- multiple selection
+
+    /// Marked entries, or the single selected one.
+    pub fn chosen(&self) -> Vec<NodeId> {
+        if !self.marked.is_empty() {
+            return self.marked.iter().copied().collect();
+        }
+        match self.selection {
+            Some(Selection::Node(id)) => vec![id],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn is_marked(&self, id: NodeId) -> bool {
+        self.marked.contains(&id)
+    }
+
+    /// Number and known size of the marked entries.
+    pub fn marked_summary(&self) -> (usize, u128) {
+        (self.marked.len(), self.marked_bytes)
+    }
+
+    pub fn clear_marks(&mut self) -> bool {
+        let changed = !self.marked.is_empty();
+        self.marked.clear();
+        self.marked_bytes = 0;
+        self.mark_anchor = None;
+        changed
+    }
+
+    fn sum_marks(&mut self) {
+        let Some(arc) = &self.data else {
+            self.marked.clear();
+            return;
+        };
+        let data = read_data(arc);
+        self.marked.retain(|&id| data.tree.attached(id));
+        self.marked_bytes = self
+            .marked
+            .iter()
+            .filter_map(|&id| node_weight(&data.tree, id, false))
+            .map(u128::from)
+            .sum();
+    }
+
+    /// Ctrl + click. The first use also keeps the plain selection.
+    pub fn toggle_mark(&mut self, index: usize, id: NodeId) {
+        self.pin_current_revision();
+        if self.marked.is_empty()
+            && let Some(Selection::Node(selected)) = self.selection
+        {
+            self.marked.insert(selected);
+        }
+        if !self.marked.remove(&id) {
+            self.marked.insert(id);
+        }
+        self.selection = Some(Selection::Node(id));
+        self.selection_index = Some(index);
+        self.mark_anchor = Some(id);
+        self.focus = Focus::Results;
+        self.sum_marks();
+        self.sync_layout_selection();
+    }
+
+    /// Shift + click. Marks every row between the anchor and `index`.
+    pub fn mark_range(&mut self, index: usize) -> bool {
+        self.pin_current_revision();
+        let cache = self.view_cache();
+        if index >= cache.rows.len() {
+            return false;
+        }
+        let anchor = self.mark_anchor.or(match self.selection {
+            Some(Selection::Node(id)) => Some(id),
+            _ => None,
+        });
+        let start = anchor.and_then(|id| cache.index_of(id)).unwrap_or(index);
+        let (low, high) = (start.min(index), start.max(index));
+        let high = high.min(low + MARK_LIMIT - 1);
+        self.marked = cache.rows[low..=high].iter().map(|row| row.id).collect();
+        self.mark_anchor = Some(cache.rows[start].id);
+        self.selection = Some(Selection::Node(cache.rows[index].id));
+        self.selection_index = Some(index);
+        self.focus = Focus::Results;
+        self.sum_marks();
+        self.sync_layout_selection();
+        true
+    }
+
+    pub fn mark_all(&mut self) -> bool {
+        self.pin_current_revision();
+        let cache = self.view_cache();
+        self.marked = cache.rows.iter().take(MARK_LIMIT).map(|r| r.id).collect();
+        self.sum_marks();
+        !self.marked.is_empty()
+    }
+
+    /// Moves the selection by `delta` rows, extending the marks on request.
+    pub fn move_selection(&mut self, delta: isize, extend: bool) -> bool {
+        self.pin_current_revision();
+        self.focus = Focus::Results;
+        let cache = self.view_cache();
+        let Some(last) = cache.rows.len().checked_sub(1) else {
+            return false;
+        };
+        let current = match self.selection {
+            Some(Selection::Node(id)) => self.current_row_index(&cache, id),
+            _ => None,
+        };
+        let index = match current {
+            _ if delta == isize::MIN => 0,
+            _ if delta == isize::MAX => last,
+            Some(index) => index.saturating_add_signed(delta).min(last),
+            None if delta > 0 => 0,
+            None => last,
+        };
+        if extend {
+            return self.mark_range(index);
+        }
+        let cleared = self.clear_marks();
+        self.select_row_index(&cache.rows, index) || cleared
+    }
+
+    // --- changes to a finished result
+
+    pub fn refresh_branch(&mut self, id: NodeId) -> bool {
+        if self.is_scanning() || self.refresh.is_some() {
+            return false;
+        }
+        let (Some(arc), Some(root)) = (self.data.clone(), self.root.clone()) else {
+            return false;
+        };
+        let path = {
+            let data = read_data(&arc);
+            if data.phase == ScanPhase::RootFailed || !node_is_dir(&data.tree, id) {
+                return false;
+            }
+            if id == data.tree.root() {
+                drop(data);
+                return self.rescan();
+            }
+            data.tree.path(id, &root)
+        };
+        self.message = None;
+        let job = crate::scan::BranchRefresh::start(arc, id, path, self.workers);
+        self.refresh = Some((id, job));
+        true
+    }
+
+    /// Files read so far by a running refresh.
+    pub fn refreshing(&self) -> Option<u64> {
+        self.refresh.as_ref().map(|(_, job)| job.files())
+    }
+
+    pub fn cancel_refresh(&mut self) {
+        if let Some((_, job)) = &self.refresh {
+            job.cancel();
+        }
+    }
+
+    /// Increases whenever entries were removed or replaced after the scan.
+    pub fn structure(&self) -> u64 {
+        self.structure
+    }
+
+    fn poll_refresh(&mut self) -> bool {
+        let Some((id, job)) = &self.refresh else {
+            return false;
+        };
+        let Some(result) = job.take() else {
+            return false;
+        };
+        let id = *id;
+        self.refresh = None;
+        match result {
+            Ok(()) => self.structure_changed(id),
+            Err(message) => self.message = Some(message),
+        }
+        true
+    }
+
+    /// Drops entries that left the disk. Returns how many were known.
+    pub fn forget(&mut self, gone: &[NodeId]) -> usize {
+        let Some(arc) = self.data.clone() else {
+            return 0;
+        };
+        let (gone, parent) = {
+            let data = read_data(&arc);
+            let tree = &data.tree;
+            let mut gone = gone.to_vec();
+            gone.retain(|&id| tree.attached(id) && id != tree.root());
+            let parent = gone.first().and_then(|&id| tree.parent(id));
+            (gone, parent)
+        };
+        let Some(parent) = parent else {
+            return 0;
+        };
+        write_data(&arc).remove_entries(&gone);
+        self.structure_changed(parent);
+        gone.len()
+    }
+
+    /// Moves every stored position off entries that left the tree.
+    fn structure_changed(&mut self, near: NodeId) {
+        let Some(arc) = self.data.clone() else {
+            return;
+        };
+        {
+            let data = read_data(&arc);
+            let tree = &data.tree;
+            if self.folder.is_some_and(|id| !tree.attached(id)) {
+                self.folder = Some(if node_is_dir(tree, near) {
+                    near
+                } else {
+                    tree.root()
+                });
+                self.selection = None;
+                self.selection_index = None;
+            }
+            for history in [&mut self.history_back, &mut self.history_forward] {
+                history.retain(|place| tree.attached(place.folder));
+                for place in history.iter_mut() {
+                    if matches!(place.selected, Some(Selection::Node(id)) if !tree.attached(id)) {
+                        place.selected = None;
+                    }
+                }
+            }
+        }
+        if matches!(self.selection, Some(Selection::Issue(_))) {
+            self.selection = None;
+        }
+        self.structure += 1;
+        self.sum_marks();
+        self.forget_tiles();
+        self.layout_cache.clear();
+        *self.issue_rows_cache.borrow_mut() = None;
+        *self.details_cache.borrow_mut() = None;
+        self.pin_current_revision();
+        self.reconcile(true);
+    }
+
+    /// Entry of the current result stored under `path`.
+    pub fn find_path(&self, path: &Path) -> Option<NodeId> {
+        let data = read_data(self.data.as_ref()?);
+        if data.phase == ScanPhase::RootFailed {
+            return None;
+        }
+        let tree = &data.tree;
+        let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+            a.eq_ignore_ascii_case(b)
+                || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        };
+        let mut wanted = path.components();
+        let mut id = tree.root();
+        if self.is_all_drives() {
+            let drive = path.ancestors().last()?;
+            id = tree.children(id).find(|&child| {
+                same(
+                    std::ffi::OsStr::new(&String::from_utf16_lossy(tree.name(child))),
+                    drive.as_os_str(),
+                )
+            })?;
+            // The prefix and the root separator were matched above.
+            wanted.by_ref().take(2).for_each(drop);
+        } else {
+            for part in self.root.as_ref()?.components() {
+                if !same(part.as_os_str(), wanted.next()?.as_os_str()) {
+                    return None;
+                }
+            }
+        }
+        for part in wanted {
+            let part = part.as_os_str();
+            id = tree.children(id).find(|&child| {
+                same(
+                    std::ffi::OsStr::new(&String::from_utf16_lossy(tree.name(child))),
+                    part,
+                )
+            })?;
+        }
+        Some(id)
+    }
+
+    /// Absolute path of an entry, unless it only groups several drives.
+    pub fn path_of(&self, id: NodeId) -> Option<PathBuf> {
+        let data = read_data(self.data.as_ref()?);
+        if !data.tree.attached(id) || (self.is_all_drives() && id == data.tree.root()) {
+            return None;
+        }
+        Some(data.tree.path(id, self.root.as_ref()?))
+    }
+
+    /// Selects an entry found elsewhere, such as in a report or in the tree.
+    pub fn go_to(&mut self, id: NodeId) -> bool {
+        let parent = {
+            let Some(arc) = &self.data else {
+                return false;
+            };
+            let data = read_data(arc);
+            if !data.tree.attached(id) {
+                return false;
+            }
+            data.tree.parent(id)
+        };
+        let Some(parent) = parent else {
+            return self.open_folder(id);
+        };
+        if self.filter_active() {
+            self.clear_filter();
+        }
+        if self.folder != Some(parent) {
+            self.enter_folder(parent);
+        }
+        self.select_node(id)
+    }
+
+    /// Key of the displayed data: scan generation and pinned revision.
+    #[cfg(feature = "gui")]
+    pub(crate) fn view_revision(&self) -> (u64, u64) {
+        (
+            self.generation.map_or(0, ScanId::value),
+            self.pinned_revision.get(),
+        )
+    }
+
+    /// Entry of the open folder that contains the selection.
+    pub fn selected_branch(&self) -> Option<NodeId> {
+        let Some(Selection::Node(mut id)) = self.selection else {
+            return None;
+        };
+        let folder = self.folder?;
+        let data = read_data(self.data.as_ref()?);
+        while let Some(parent) = data.tree.parent(id) {
+            if parent == folder {
+                return Some(id);
+            }
+            id = parent;
+        }
+        None
+    }
+
+    /// Modification time of an entry, or zero.
+    pub fn modified(&self, id: NodeId) -> u32 {
+        self.data
+            .as_ref()
+            .map_or(0, |data| modified_of(&read_data(data).tree, id))
+    }
+
+    pub fn by_allocation(&self) -> bool {
+        self.by_allocation
+    }
+
+    /// Switches the map between logical and allocated sizes.
+    pub fn set_by_allocation(&mut self, on: bool) {
+        if self.by_allocation != on {
+            self.by_allocation = on;
+            self.outdate_map();
+        }
+    }
+
+    pub fn set_row_order(&mut self, order: RowOrder) {
+        self.row_order = order;
+        self.view_cache.get_mut().take();
+        self.reconcile(true);
+    }
+
+    pub fn set_filter_draft(&mut self, draft: &FilterDraft) {
+        self.clear_filter();
+        for (field, value) in [
+            (FilterField::Name, &draft.name),
+            (FilterField::Extension, &draft.extension),
+            (FilterField::Minimum, &draft.min_bytes),
+        ] {
+            if !value.is_empty() {
+                self.set_filter_field(field, value);
+            }
+        }
+    }
+
+    pub fn set_message(&mut self, text: impl Into<String>) {
+        self.message = Some(text.into());
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn finished_record(&self) -> Option<crate::settings::ScanRecord> {
+        let data = read_data(self.data.as_ref()?);
+        if !matches!(data.phase, ScanPhase::Complete | ScanPhase::Partial) {
+            return None;
+        }
+        Some(crate::settings::ScanRecord {
+            path: if self.is_all_drives() {
+                ALL_DRIVES.into()
+            } else {
+                self.root.as_ref()?.display().to_string()
+            },
+            when: crate::settings::unix_now(),
+            files: data.files,
+            directories: data.directories,
+            bytes: u64::try_from(data.known_bytes).ok()?,
+            elapsed_ms: data.elapsed_ms?,
+            mft: data.mft,
+            partial: data.phase == ScanPhase::Partial,
+        })
+    }
+
+    /// Lines for the diagnostics panel, computed when it is drawn.
+    #[cfg(feature = "gui")]
+    pub(crate) fn diagnostics(&self) -> Vec<(&'static str, String)> {
+        let memory = crate::profile::current_memory();
+        let size = |n: usize| format_bytes(n as u128);
+        let mut lines = vec![
+            (
+                "Pamięć procesu",
+                format_bytes(memory.working_set_bytes.into()),
+            ),
+            (
+                "Szczyt pamięci",
+                format_bytes(memory.peak_working_set_bytes.into()),
+            ),
+            ("Pamięć prywatna", format_bytes(memory.private_bytes.into())),
+            ("Wątki skanera", self.workers.to_string()),
+        ];
+        let Some(arc) = &self.data else {
+            return lines;
+        };
+        let data = read_data(arc);
+        let (nodes, nodes_cap, names, names_cap) = data.tree.buffer_bytes();
+        let entries = data.files + data.directories;
+        lines.extend([
+            ("Silnik", if data.mft { "MFT" } else { "Win32" }.to_owned()),
+            (
+                "Czas skanu",
+                data.elapsed_ms.map_or("—".into(), format_elapsed_ms),
+            ),
+            (
+                "Szybkość",
+                data.elapsed_ms
+                    .filter(|&ms| ms > 0.)
+                    .map_or("—".into(), |ms| {
+                        format!(
+                            "{} wpisów/s",
+                            format_count((entries as f64 * 1000. / ms) as u64)
+                        )
+                    }),
+            ),
+            ("Dodawanie do drzewa", format_elapsed_ms(data.apply_ms)),
+            (
+                "Sumowanie",
+                format!(
+                    "{} w {} przebiegach",
+                    format_elapsed_ms(data.finalize_ms),
+                    data.finalize_count
+                ),
+            ),
+            ("Partie danych", format_count(data.batches)),
+            (
+                "Rekordy drzewa",
+                format!("{} z {}", size(nodes), size(nodes_cap)),
+            ),
+            ("Nazwy", format!("{} z {}", size(names), size(names_cap))),
+            (
+                "Rekordy nieużywane po zmianach",
+                format_count((data.tree.len() as u64).saturating_sub(entries)),
+            ),
+            ("Sumy folderów", size(data.tree.pending_bytes())),
+            (
+                "Kafle mapy",
+                self.layout
+                    .current()
+                    .map_or("—".into(), |s| s.tiles().len().to_string()),
+            ),
+            (
+                "Ostatni układ mapy",
+                self.layout_ms
+                    .map_or("—".into(), |ms| format!("{ms:.2} ms").replace('.', ",")),
+            ),
+        ]);
+        lines
+    }
+
     // --- internals
 
     fn has_data(&self) -> bool {
         let Some(arc) = &self.data else {
             return false;
         };
-        lock_data(arc).phase != ScanPhase::RootFailed
-    }
-
-    fn filter_view_from(&self, data: &ScanData, folder: NodeId) -> FilterView {
-        self.filter.evaluate_tree(
-            data.generation,
-            self.pinned_revision.get(),
-            self.filter_revision,
-            &data.tree,
-            folder,
-        )
+        read_data(arc).phase != ScanPhase::RootFailed
     }
 
     /// Pins the view to the current data revision so user actions rebuild the
     /// view immediately instead of waiting for the next poll refresh.
     fn pin_current_revision(&mut self) {
-        let revision = match &self.data {
-            Some(arc) => lock_data(arc).revision,
-            None => 0,
+        let (revision, scanning) = match &self.data {
+            Some(arc) => {
+                let data = read_data(arc);
+                (data.revision, !data.phase.is_terminal())
+            }
+            None => (0, false),
         };
+        // The list on screen refreshes itself while a scan runs. Rebuilding it
+        // for every click would only hold up the click.
+        if self.background
+            && scanning
+            && let Some((generation, folder)) = self.generation.zip(self.folder)
+            && self.shows(generation, folder)
+        {
+            return;
+        }
         self.pinned_revision.set(revision);
         self.last_view_refresh = Some(Instant::now());
         self.view_filter_revision = self.filter_revision;
@@ -1728,6 +2561,7 @@ impl AppModel {
                 && cache.data_revision == 0
                 && cache.folder.is_none()
                 && cache.filter_revision == self.filter_revision
+                && cache.order == self.row_order
             {
                 return Rc::clone(cache);
             }
@@ -1740,15 +2574,16 @@ impl AppModel {
                 data_revision: 0,
                 folder: None,
                 filter_revision: self.filter_revision,
+                order: self.row_order,
                 has_data: false,
-                rows: Vec::new(),
+                provisional: false,
+                rows: Rc::default(),
                 visible: Default::default(),
-                row_index: Default::default(),
-                view: Rc::new(view),
+                lookup: Cell::default(),
+                view: Arc::new(view),
                 coverage: Rc::new(coverage),
                 breadcrumb: Rc::new(Vec::new()),
                 path_text: String::new(),
-                issues: Rc::new(Vec::new()),
                 status: Rc::new(status_from(None)),
             });
             *self.view_cache.borrow_mut() = Some(Rc::clone(&cache));
@@ -1764,46 +2599,214 @@ impl AppModel {
             && cache.data_revision == key_revision
             && cache.folder == key_folder
             && cache.filter_revision == self.filter_revision
+            && cache.order == self.row_order
         {
             return Rc::clone(cache);
         }
-        let data = lock_data(arc);
-        let key_generation = data.generation;
-        let key_revision = data.revision;
-        self.pinned_revision.set(key_revision);
+        if let Some(cache) = self.view_in_background(arc) {
+            return cache;
+        }
+        let data = read_data(arc);
         let folder = self.folder.unwrap_or_else(|| data.tree.root());
-        let view = self.filter_view_from(&data, folder);
+        let access = Direct(&data);
+        let view = self.reusable_view(&data, folder).unwrap_or_else(|| {
+            let view = view::evaluate(&access, &self.filter, self.filter_revision, folder);
+            Arc::new(view.expect("a direct build cannot be stopped"))
+        });
         let rows = if data.phase == ScanPhase::RootFailed {
             Vec::new()
         } else {
-            rows_from(&data, &view)
+            view::order_rows(&access, &view, self.row_order)
+                .expect("a direct build cannot be stopped")
         };
+        self.pinned_revision.set(data.revision);
+        self.store_view(&data, view, Rc::new(rows), false)
+    }
+
+    /// Filter result of the visible list, if only the order has changed.
+    fn reusable_view(&self, data: &ScanData, folder: NodeId) -> Option<Arc<FilterView>> {
+        let cache = self.view_cache.borrow();
+        let cache = cache.as_ref()?;
+        let fits = cache.has_data
+            && !cache.provisional
+            && cache.generation == data.generation
+            && cache.view.data_revision == data.revision
+            && cache.folder == Some(folder)
+            && cache.filter_revision == self.filter_revision;
+        fits.then(|| Arc::clone(&cache.view))
+    }
+
+    /// Whether the cached list belongs to this folder and filter.
+    fn shows(&self, generation: ScanId, folder: NodeId) -> bool {
+        self.view_cache.borrow().as_ref().is_some_and(|cache| {
+            cache.has_data
+                && cache.generation == generation
+                && cache.folder == Some(folder)
+                && cache.filter_revision == self.filter_revision
+                && cache.order == self.row_order
+        })
+    }
+
+    fn start_list(&self, arc: &Arc<SharedData>, folder: NodeId, reuse: Option<Arc<FilterView>>) {
+        let (generation, revision, terminal) = {
+            let data = read_data(arc);
+            (data.generation, data.revision, data.phase.is_terminal())
+        };
+        let key = ListKey {
+            generation,
+            folder,
+            filter_revision: self.filter_revision,
+            order: self.row_order,
+            revision: terminal.then_some(revision),
+        };
+        let mut slot = self.list_job.borrow_mut();
+        if slot.as_ref().is_none_or(|job| job.key != key) {
+            let filter = self.filter.clone();
+            *slot = Some(Job::start(key, Arc::clone(arc), revision, move |access| {
+                let view = match reuse {
+                    Some(view) => view,
+                    None => Arc::new(view::evaluate(
+                        access,
+                        &filter,
+                        key.filter_revision,
+                        folder,
+                    )?),
+                };
+                let rows = view::order_rows(access, &view, key.order)?;
+                Some(BuiltList { view, rows })
+            }));
+        }
+    }
+
+    /// Builds the list of a large folder on another thread. Returns the list, or
+    /// a stand-in when it takes too long for one frame. `None` asks the caller to
+    /// build it at once.
+    fn view_in_background(&self, arc: &Arc<SharedData>) -> Option<Rc<ViewCache>> {
+        if !self.background {
+            return None;
+        }
+        let (folder, reuse) = {
+            let data = read_data(arc);
+            let folder = self.folder.unwrap_or_else(|| data.tree.root());
+            if data.phase == ScanPhase::RootFailed || !is_large(&data.tree, folder) {
+                return None;
+            }
+            (folder, self.reusable_view(&data, folder))
+        };
+        self.start_list(arc, folder, reuse);
+        let progress = self.list_job.borrow().as_ref()?.wait(self.view_budget);
+        match progress {
+            Progress::Ready(built) => {
+                self.list_job.borrow_mut().take();
+                Some(self.install_list(arc, built))
+            }
+            Progress::Lost => {
+                self.list_job.borrow_mut().take();
+                None
+            }
+            Progress::Running => {
+                let data = read_data(arc);
+                let previous = self.view_cache.borrow().clone().filter(|cache| {
+                    cache.generation == data.generation && cache.folder == Some(folder)
+                });
+                let (view, rows) = match previous {
+                    Some(cache) => (Arc::clone(&cache.view), Rc::clone(&cache.rows)),
+                    None => {
+                        let revision = self.pinned_revision.get();
+                        let empty = self.filter.evaluate(
+                            data.generation,
+                            revision,
+                            self.filter_revision,
+                            &[],
+                        );
+                        (Arc::new(empty), Rc::default())
+                    }
+                };
+                Some(self.store_view(&data, view, rows, true))
+            }
+        }
+    }
+
+    fn install_list(&self, arc: &SharedData, built: BuiltList) -> Rc<ViewCache> {
+        self.pinned_revision.set(built.view.data_revision);
+        *self.details_cache.borrow_mut() = None;
+        self.store_view(&read_data(arc), built.view, Rc::new(built.rows), false)
+    }
+
+    fn store_view(
+        &self,
+        data: &ScanData,
+        view: Arc<FilterView>,
+        rows: Rc<Vec<RowKey>>,
+        provisional: bool,
+    ) -> Rc<ViewCache> {
         let coverage = Coverage::from_view(&view, data.phase, data.reason.clone(), &data.issues);
         let (breadcrumb, path_text) = if data.phase == ScanPhase::RootFailed {
             (Vec::new(), String::new())
         } else {
-            (self.breadcrumb_from(&data), self.path_text_from(&data))
+            (self.breadcrumb_from(data), self.path_text_from(data))
         };
-        let issues = self.issue_rows_from(&data);
-        let status = status_from(Some(&data));
         let cache = Rc::new(ViewCache {
-            generation: key_generation,
-            data_revision: key_revision,
-            folder: key_folder,
+            generation: data.generation,
+            data_revision: self.pinned_revision.get(),
+            folder: self.folder,
             filter_revision: self.filter_revision,
+            order: self.row_order,
             has_data: true,
+            provisional,
             rows,
             visible: Default::default(),
-            row_index: Default::default(),
-            view: Rc::new(view),
+            lookup: Cell::default(),
+            view,
             coverage: Rc::new(coverage),
             breadcrumb: Rc::new(breadcrumb),
             path_text,
-            issues,
-            status: Rc::new(status),
+            status: Rc::new(status_from(Some(data))),
         });
         *self.view_cache.borrow_mut() = Some(Rc::clone(&cache));
         cache
+    }
+
+    /// Takes over finished background builds. Returns whether the view changed.
+    fn poll_jobs(&mut self) -> bool {
+        let Some(arc) = self.data.clone() else {
+            return false;
+        };
+        let mut changed = false;
+        let list = self.list_job.get_mut();
+        let progress = list.as_ref().map_or(Progress::Running, Job::poll);
+        if !matches!(progress, Progress::Running) {
+            let key = list.take().expect("polled above").key;
+            let wanted = Some(key.generation) == self.generation
+                && Some(key.folder) == self.folder
+                && key.filter_revision == self.filter_revision
+                && key.order == self.row_order;
+            let waiting = |cache: &Rc<ViewCache>| cache.provisional;
+            match progress {
+                Progress::Ready(built) if wanted => {
+                    self.install_list(&arc, built);
+                    self.reconcile(true);
+                }
+                // The next request for the list starts over.
+                _ if self.view_cache.get_mut().as_ref().is_some_and(waiting) => {
+                    self.view_cache.get_mut().take();
+                }
+                _ => {}
+            }
+            changed = true;
+        }
+        let map = self.map_job.as_ref().map(Job::poll);
+        if let Some(Progress::Ready(_) | Progress::Lost) = &map {
+            let options = self.map_job.take().expect("polled above").key.1;
+            if let Some(Progress::Ready(map)) = map
+                && options == self.map_options
+                && Some(map.key.folder) == self.folder
+            {
+                self.show_map(map);
+            }
+            changed = true;
+        }
+        changed
     }
 
     fn breadcrumb_from(&self, data: &ScanData) -> Vec<Crumb> {
@@ -1880,6 +2883,10 @@ impl AppModel {
             let path = data.tree.path(issue.node, root).display().to_string();
             let reason = match issue.os_code {
                 Some(code) => format!("{} (kod {code})", issue.kind.label()),
+                None if data.mft => data
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| issue.kind.label().to_string()),
                 None => issue.kind.label().to_string(),
             };
             rows.push(IssueRow {
@@ -1906,7 +2913,7 @@ impl AppModel {
             return;
         };
         let (generation, root) = {
-            let data = lock_data(&arc);
+            let data = read_data(&arc);
             (data.generation, data.tree.root())
         };
         if self.generation != Some(generation) || self.folder.is_none() {
@@ -1916,11 +2923,20 @@ impl AppModel {
             self.layout_meta.clear();
         }
         let cache = self.view_cache();
+        if cache.provisional {
+            // Judge the selection once the right rows are there.
+            if !allow_nested {
+                self.filtered_folder = self.folder;
+            }
+            return;
+        }
+        let filtered = self.filtered_folder.take();
+        let allow_nested = allow_nested && (filtered.is_none() || filtered != self.folder);
         let rows = &cache.rows;
 
         let issue_count = cache.coverage.issues.len();
         let nested_valid = {
-            let data = lock_data(&arc);
+            let data = read_data(&arc);
             if data.phase == ScanPhase::RootFailed {
                 false
             } else {
@@ -1966,6 +2982,7 @@ impl AppModel {
     }
 
     fn enter_folder(&mut self, id: NodeId) {
+        self.clear_marks();
         self.pin_current_revision();
         if let Some(folder) = self.folder {
             self.history_back.push(Location {
@@ -1998,7 +3015,7 @@ impl AppModel {
                 return false;
             };
             let exists = {
-                let data = lock_data(&arc);
+                let data = read_data(&arc);
                 data.phase != ScanPhase::RootFailed && node_is_dir(&data.tree, location.folder)
             };
             if !exists {
@@ -2015,6 +3032,7 @@ impl AppModel {
                     self.history_back.push(current);
                 }
             }
+            self.clear_marks();
             if self.folder != Some(location.folder) {
                 self.layout_meta.clear();
             }
@@ -2079,6 +3097,7 @@ impl AppModel {
 fn status_from(data: Option<&ScanData>) -> StatusView {
     let mut view = StatusView {
         phase_label: "Wybierz dysk albo folder do sprawdzenia.".into(),
+        show_result_detail: false,
         detail: String::new(),
         files: 0,
         directories: 0,
@@ -2095,6 +3114,7 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
     view.directories = data.directories;
     view.bytes_text = format_bytes(data.known_bytes);
     view.issues = data.issues.len();
+    view.show_result_detail = data.fallback.is_some() || (data.mft && data.reason.is_some());
     match data.phase {
         ScanPhase::Scanning => {
             view.phase_label = "Skanowanie…".into();
@@ -2150,103 +3170,36 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
             view.has_result = false;
         }
     }
+    if data.mft {
+        view.phase_label.push_str(" · MFT");
+        if let Some(reason) = &data.reason {
+            view.detail.clone_from(reason);
+        }
+    }
+    if let Some(reason) = &data.fallback {
+        view.detail = format!("Skan Win32. {reason}");
+    }
     view
 }
 
-/// Size text for a tree node; shared by `node_size_text` and tile metadata.
-fn node_size_text_for(tree: &Tree, id: NodeId) -> String {
-    if tree.is_dir(id) {
-        let total = tree.total(id);
-        match (total.known_bytes, total.incomplete) {
-            (None, _) => "Rozmiar przekracza zakres".to_string(),
-            (Some(0), true) => "Rozmiar nieznany".to_string(),
-            (Some(bytes), _) => format_bytes(u128::from(bytes)),
-        }
-    } else {
-        match tree.file_bytes(id) {
-            Some(bytes) => format_bytes(u128::from(bytes)),
-            None => "Rozmiar nieznany".to_string(),
-        }
-    }
+/// Whether a view of `folder` may touch more entries than one frame allows.
+fn is_large(tree: &Tree, folder: NodeId) -> bool {
+    tree.dir_stats(folder)
+        .is_some_and(|stats| stats.files + stats.folders > SMALL_FOLDER)
 }
 
-/// Tile metadata keyed by node id for every node tile in a layout snapshot.
-fn build_layout_meta(
-    tree: &Tree,
-    tiles: &[NestedTile],
-    total: Option<u64>,
-) -> HashMap<NodeId, TileMeta> {
-    let mut meta: HashMap<NodeId, TileMeta> = HashMap::with_capacity(tiles.len());
-    for tile in tiles {
-        if let TileId::Node(id) = tile.id {
-            // The layout always emits parents before their children.
-            if tile.depth > 0
-                && let Some(parent) = tree.parent(id).and_then(|p| meta.get_mut(&p))
-            {
-                parent.expanded = true;
-            }
-            meta.entry(id).or_insert_with(|| TileMeta {
-                expanded: false,
-                share_tenths: total
-                    .filter(|_| tile.depth == 0 && tile.rect.w >= 140.)
-                    .and_then(|den| {
-                        let bytes = if tree.is_dir(id) {
-                            tree.total(id).known_bytes
-                        } else {
-                            tree.file_bytes(id)
-                        }?;
-                        Some(
-                            ((u128::from(bytes) * 1000 + u128::from(den) / 2) / u128::from(den))
-                                as u16,
-                        )
-                    }),
-                name: String::from_utf16_lossy(tree.name(id)),
-                size_text: node_size_text_for(tree, id),
-                is_dir: tree.is_dir(id),
-            });
-        }
-    }
-    meta
-}
-
+#[cfg(test)]
 fn rows_from(data: &ScanData, view: &FilterView) -> Vec<RowKey> {
-    struct SortRow {
-        key: RowKey,
-        bytes: Option<u64>,
-        name: String,
-    }
-    let decoded_name = |id: NodeId| -> String {
-        char::decode_utf16(data.tree.name(id).iter().copied())
-            .map(|result| result.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect()
-    };
-    // The tree limit leaves u32::MAX available for unresolved rows.
-    let mut rows = Vec::with_capacity(view.matched.len() + view.unresolved.len());
-    rows.extend(view.matched.iter().enumerate().map(|(i, m)| SortRow {
-        key: RowKey {
-            id: m.id,
-            slot: i as u32,
-        },
-        bytes: m.bytes,
-        name: decoded_name(m.id),
-    }));
-    rows.extend(view.unresolved.iter().map(|&id| SortRow {
-        key: RowKey { id, slot: u32::MAX },
-        bytes: None,
-        name: decoded_name(id),
-    }));
-    rows.sort_unstable_by(|a, b| {
-        b.bytes
-            .cmp(&a.bytes)
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.key.id.cmp(&b.key.id))
-    });
-    rows.into_iter().map(|row| row.key).collect()
+    ordered_rows(data, view, RowOrder::default())
+}
+#[cfg(test)]
+fn ordered_rows(data: &ScanData, view: &FilterView, order: RowOrder) -> Vec<RowKey> {
+    view::order_rows(&Direct(data), view, order).unwrap()
 }
 
 /// Returns the node chain from the root to `target`, inclusive.
 fn path_to(tree: &Tree, target: NodeId) -> Option<Vec<NodeId>> {
-    if !tree.contains(target) {
+    if !tree.attached(target) {
         return None;
     }
     let mut chain = vec![target];
@@ -2263,7 +3216,7 @@ fn path_to(tree: &Tree, target: NodeId) -> Option<Vec<NodeId>> {
 }
 
 fn node_is_dir(tree: &Tree, target: NodeId) -> bool {
-    tree.contains(target) && tree.is_dir(target)
+    tree.attached(target) && tree.is_dir(target)
 }
 
 /// True iff `id` is a strict descendant of `folder` in `tree`.
@@ -2281,19 +3234,11 @@ fn is_strict_descendant(tree: &Tree, folder: NodeId, id: NodeId) -> bool {
     false
 }
 
-fn nested_item(tree: &Tree, id: NodeId, bytes: u64) -> NestedItem {
-    NestedItem {
-        id,
-        bytes: u128::from(bytes),
-        name: tree.name(id).to_vec(),
-        is_dir: tree.is_dir(id),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::filter::{DetailsSubject, SizeState};
+    use crate::layout::NestedItem;
     use std::ffi::OsStr;
     use std::fs;
     use std::io;
@@ -2356,32 +3301,148 @@ mod tests {
     #[ignore = "Release benchmark: optional DISK_VIEW_ROOT, plus a flat synthetic folder"]
     fn measure_view_buffers() {
         use crate::profile::current_memory;
-        use std::time::Instant;
-        fn measure(mut app: AppModel, label: &str) {
-            let base = current_memory().working_set_bytes;
-            let start = Instant::now();
-            app.set_view_mode(ViewMode::Map);
-            app.poll();
-            app.ensure_layout(1920., 1080., 1.);
-            let map = start.elapsed();
-            let map_mem = current_memory().working_set_bytes;
-            let start = Instant::now();
-            app.set_view_mode(ViewMode::List);
-            let first = app.visible_rows(0..50);
-            std::hint::black_box(&first);
-            let list = start.elapsed();
-            let list_mem = current_memory().working_set_bytes;
-            let start = Instant::now();
-            app.set_filter_field(FilterField::Minimum, "100");
-            let filtered = app.visible_rows(0..50);
-            let filter = start.elapsed();
-            let mem = current_memory().working_set_bytes;
-            eprintln!(
-                "VIEW {label} rows={} filtered={} base={base} map={map:?}/{map_mem} list={list:?}/{list_mem} filter={filter:?}/{mem}",
-                first.len(),
-                filtered.len()
-            );
+
+        fn median(mut samples: Vec<Duration>) -> Duration {
+            samples.sort();
+            samples[samples.len() / 2]
         }
+
+        // Drops the cached view and rewinds the revision marker so the next
+        // `poll` rebuilds `view_cache` (filter evaluation + row sort).
+        fn reset_view_cache(app: &mut AppModel) {
+            app.view_cache.borrow_mut().take();
+            let revision = app
+                .data
+                .as_ref()
+                .map(|arc| read_data(arc).revision)
+                .unwrap_or(0);
+            app.last_seen_revision = revision.wrapping_sub(1);
+            app.last_view_refresh = None;
+        }
+
+        fn measure(mut app: AppModel, label: &str) {
+            const REPEATS: usize = 5;
+            for (state, filter_value) in [("all", None), ("min100", Some("100"))] {
+                app.clear_filter();
+                app.selection = None;
+                app.selection_index = None;
+                if let Some(value) = filter_value {
+                    app.set_filter_field(FilterField::Minimum, value);
+                }
+                let mem_base = current_memory();
+                let base_ws = mem_base.working_set_bytes;
+
+                let mut poll_build = Vec::with_capacity(REPEATS);
+                let mut visible_first = Vec::with_capacity(REPEATS);
+                let mut visible_cached = Vec::with_capacity(REPEATS);
+                let mut index_cold = Vec::with_capacity(REPEATS);
+                let mut index_warm = Vec::with_capacity(REPEATS);
+                let mut select_node = Vec::with_capacity(REPEATS);
+                let mut rows_seen = 0usize;
+                let mut selected_row = None;
+                // Deltas vs. config base after: poll, first rows, cached rows,
+                // cold lookup, select_node (recorded on the last repeat).
+                let mut mem_deltas = [0u64; 5];
+                for _ in 0..REPEATS {
+                    app.selection = None;
+                    app.selection_index = None;
+                    reset_view_cache(&mut app);
+
+                    // (a) poll -> rebuild view_cache (filter evaluation + sort).
+                    let start = Instant::now();
+                    app.poll();
+                    poll_build.push(start.elapsed());
+                    let after_build = current_memory().working_set_bytes;
+
+                    // (b) first visible_rows on the clean cache.
+                    let start = Instant::now();
+                    let page = app.visible_rows(0..50);
+                    visible_first.push(start.elapsed());
+                    let after_first = current_memory().working_set_bytes;
+                    rows_seen = page.len();
+
+                    // (c) same range again: cached Rc.
+                    let start = Instant::now();
+                    let same = app.visible_rows(0..50);
+                    visible_cached.push(start.elapsed());
+                    let after_cached = current_memory().working_set_bytes;
+                    assert!(Rc::ptr_eq(&page, &same));
+
+                    // (d) selection lookup (cold lazy row index) and select_node.
+                    // Pick a row halfway down the sorted list so select_node's
+                    // linear position scan is not resolved by the first rows.
+                    let target = {
+                        let cache = app.view_cache();
+                        cache.rows.get(cache.rows.len() / 2).map(|key| key.id)
+                    };
+                    let start = Instant::now();
+                    app.selection = target.map(Selection::Node);
+                    app.selection_index = None;
+                    let cold = app.selection_row_index();
+                    index_cold.push(start.elapsed());
+                    let after_cold = current_memory().working_set_bytes;
+
+                    let start = Instant::now();
+                    let warm = app.selection_row_index();
+                    index_warm.push(start.elapsed());
+                    assert_eq!(cold, warm);
+                    selected_row = warm;
+
+                    let start = Instant::now();
+                    if let Some(id) = target {
+                        std::hint::black_box(app.select_node(id));
+                    }
+                    select_node.push(start.elapsed());
+                    let after_select = current_memory().working_set_bytes;
+
+                    mem_deltas = [
+                        after_build.saturating_sub(base_ws),
+                        after_first.saturating_sub(base_ws),
+                        after_cached.saturating_sub(base_ws),
+                        after_cold.saturating_sub(base_ws),
+                        after_select.saturating_sub(base_ws),
+                    ];
+                }
+
+                // (e) layout build for the map view. MapBase rendering data is
+                // measured separately in `ui::tests::measure_dense_map`.
+                app.set_view_mode(ViewMode::Map);
+                let mut layout = Vec::with_capacity(REPEATS);
+                for i in 0..REPEATS {
+                    let width = 1920.0 + i as f32 + 0.5;
+                    let start = Instant::now();
+                    let key = app.ensure_layout(width, 1080., 1.);
+                    std::hint::black_box(key);
+                    layout.push(start.elapsed());
+                }
+                let end_mem = current_memory();
+
+                eprintln!(
+                    "VIEW {label}/{state}: rows={rows_seen} selected_row={selected_row:?} poll_build_median={:?} visible_first_median={:?} visible_cached_median={:?} selection_index_cold_median={:?} selection_index_warm_median={:?} select_node_median={:?} ensure_layout_median={:?}",
+                    median(poll_build),
+                    median(visible_first),
+                    median(visible_cached),
+                    median(index_cold),
+                    median(index_warm),
+                    median(select_node),
+                    median(layout),
+                );
+                eprintln!(
+                    "VIEW_MEM {label}/{state}: base_ws={base_ws} ws_delta(build={} first={} cached={} index_cold={} select={} layout={}) peak_ws={} private={} peak_private={}",
+                    mem_deltas[0],
+                    mem_deltas[1],
+                    mem_deltas[2],
+                    mem_deltas[3],
+                    mem_deltas[4],
+                    end_mem.working_set_bytes.saturating_sub(base_ws),
+                    end_mem.peak_working_set_bytes,
+                    end_mem.private_bytes,
+                    end_mem.peak_private_bytes,
+                );
+            }
+            app.clear_filter();
+        }
+
         if let Ok(path) = std::env::var("DISK_VIEW_ROOT") {
             let mut app = AppModel::with_source(path, 4);
             assert!(app.start_scan());
@@ -2403,7 +3464,7 @@ mod tests {
         d.files = 200_000;
         d.revision = 1;
         d.phase = ScanPhase::Complete;
-        app.data = Some(Arc::new(Mutex::new(d)));
+        app.data = Some(Arc::new(std::sync::RwLock::new(d)));
         app.folder = Some(root);
         app.root = Some(PathBuf::from("C:\\fixture"));
         app.generation = Some(gen_id);
@@ -2425,7 +3486,7 @@ mod tests {
         d.tree.finalize();
         d.revision = 1;
         d.phase = ScanPhase::Complete;
-        app.data = Some(Arc::new(Mutex::new(d)));
+        app.data = Some(Arc::new(std::sync::RwLock::new(d)));
         app.folder = Some(root);
         app.generation = Some(gen_id);
         assert_eq!(app.row_count(), 301);
@@ -2433,7 +3494,7 @@ mod tests {
         assert_eq!(page[0].bytes, Some(49));
         assert_eq!(page[49].name, "file-000");
         assert!(Rc::ptr_eq(&page, &app.visible_rows(250..300)));
-        assert!(app.view_cache().row_index.get().is_none());
+        assert!(app.view_cache().lookup.get().is_none());
         assert_eq!(app.view_cache().index_of(page[0].id), Some(250));
         app.set_filter_field(FilterField::Minimum, "49");
         let tail = app.visible_rows(250..300);
@@ -2442,6 +3503,12 @@ mod tests {
         assert_eq!(tail[1].name, "�");
         assert!(app.visible_rows(300..310).is_empty());
     }
+    fn forget_missing(app: &mut AppModel, ids: &[NodeId]) -> usize {
+        let mut gone = ids.to_vec();
+        gone.retain(|&id| crate::windows::is_gone(&app.path_of(id).unwrap()));
+        app.forget(&gone)
+    }
+
     fn row_id(app: &AppModel, name: &str) -> NodeId {
         app.rows()
             .iter()
@@ -2452,11 +3519,116 @@ mod tests {
 
     fn find_child(app: &AppModel, parent: NodeId, name: &str) -> NodeId {
         let arc = app.data.as_ref().expect("scan data");
-        let data = lock_data(arc);
+        let data = read_data(arc);
         data.tree
             .children(parent)
             .find(|&id| String::from_utf16_lossy(data.tree.name(id)) == name)
             .unwrap_or_else(|| panic!("missing child {name}"))
+    }
+
+    #[test]
+    fn marks_ranges_and_keyboard_extension() {
+        let temp = TempDir::new("marks");
+        for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            write_file(&temp.path().join(name), 40 - i * 10);
+        }
+        let mut app = scan_model(&temp);
+        let ids: Vec<_> = app.rows().iter().map(|r| r.id).collect();
+        app.select_visible_row(0, ids[0]);
+        assert_eq!(app.chosen(), [ids[0]]);
+        app.toggle_mark(2, ids[2]);
+        assert_eq!(app.marked_summary(), (2, 60));
+        app.toggle_mark(2, ids[2]);
+        assert_eq!(app.marked_summary(), (1, 40));
+        app.select_visible_row(1, ids[1]);
+        assert_eq!(app.marked_summary().0, 0);
+        assert!(app.mark_range(3));
+        assert_eq!(app.marked_summary(), (3, 60));
+        // The range is measured from the same anchor every time.
+        assert!(app.mark_range(0));
+        assert_eq!(app.marked_summary(), (2, 70));
+        app.move_selection(1, false);
+        assert_eq!(app.marked_summary().0, 0);
+        app.move_selection(1, true);
+        app.move_selection(1, true);
+        assert_eq!(app.marked_summary().0, 3);
+        assert!(app.mark_all() && app.marked_summary().0 == 4);
+        app.move_selection(isize::MIN, false);
+        assert_eq!(app.selection(), Some(Selection::Node(ids[0])));
+        app.set_filter_field(FilterField::Name, "a");
+        assert_eq!(app.marked_summary().0, 0);
+    }
+
+    #[test]
+    fn refresh_and_removal_keep_the_view_valid() {
+        let temp = TempDir::new("structure");
+        let sub = temp.path().join("sub");
+        std::fs::create_dir_all(sub.join("deep")).unwrap();
+        write_file(&sub.join("deep").join("x"), 100);
+        write_file(&temp.path().join("top"), 10);
+        let mut app = scan_model(&temp);
+        let sub_id = row_id(&app, "sub");
+        app.open_folder(sub_id);
+        let deep = row_id(&app, "deep");
+        app.open_folder(deep);
+        assert_eq!(
+            app.find_path(&sub.join("DEEP").join("x")).map(|_| ()),
+            Some(())
+        );
+        assert_eq!(app.find_path(&temp.path().join("nope")), None);
+        assert_eq!(app.path_of(deep), Some(sub.join("deep")));
+
+        std::fs::rename(sub.join("deep"), sub.join("other")).unwrap();
+        assert!(app.refresh_branch(sub_id));
+        assert!(!app.refresh_branch(sub_id));
+        while app.refreshing().is_some() {
+            app.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The open folder vanished, so the refreshed one takes its place.
+        assert_eq!((app.folder(), app.structure()), (Some(sub_id), 1));
+        assert_eq!(app.rows()[0].name, "other");
+        while app.history_back() {
+            assert_ne!(app.folder(), Some(deep));
+        }
+
+        app.open_folder(sub_id);
+        let other = row_id(&app, "other");
+        // Nothing disappears from the result while it still exists on disk.
+        assert_eq!(forget_missing(&mut app, &[other]), 0);
+        std::fs::remove_dir_all(&sub).unwrap();
+        let x = find_child(&app, other, "x");
+        app.go_to(x);
+        assert_eq!(forget_missing(&mut app, &[sub_id, x]), 2);
+        assert_eq!(app.status_view().files, 1);
+        assert_eq!(app.rows().len(), 1);
+        assert!(!app.go_to(x));
+    }
+
+    #[test]
+    fn map_weights_and_new_columns_use_allocation() {
+        let temp = TempDir::new("allocation");
+        write_file(&temp.path().join("big"), 9000);
+        write_file(&temp.path().join("other"), 5000);
+        let mut app = scan_model(&temp);
+        let rows = app.rows();
+        assert!(
+            rows.iter()
+                .all(|r| r.allocated.is_some_and(|n| n >= r.bytes.unwrap()))
+        );
+        assert!(rows.iter().all(|r| r.modified > 1_600_000_000));
+        for column in [SortColumn::Allocated, SortColumn::Modified] {
+            app.sort_rows(column);
+            assert_eq!(app.rows().len(), 2);
+        }
+        app.ensure_layout(600., 400., 1.).unwrap();
+        let id = row_id(&app, "big");
+        let logical = app.tile_meta(id).unwrap().size_text.clone();
+        app.set_by_allocation(true);
+        app.ensure_layout(600., 400., 1.).unwrap();
+        let allocated = app.tile_meta(id).unwrap().size_text.clone();
+        assert_ne!(logical, allocated);
+        assert_eq!(allocated, format_bytes(rows[0].allocated.unwrap().into()));
     }
 
     #[test]
@@ -3508,7 +4680,7 @@ mod tests {
         assert!(Rc::ptr_eq(&rows_a, &rows_b));
         let view_a = app.filter_view();
         let view_b = app.filter_view();
-        assert!(Rc::ptr_eq(&view_a, &view_b));
+        assert!(Arc::ptr_eq(&view_a, &view_b));
         let coverage_a = app.coverage();
         let coverage_b = app.coverage();
         assert!(Rc::ptr_eq(&coverage_a, &coverage_b));
@@ -3527,7 +4699,7 @@ mod tests {
         let rows_poll = app.rows();
         assert!(Rc::ptr_eq(&rows_a, &rows_poll));
         assert!(Rc::ptr_eq(&status_a, &app.status_view()));
-        assert!(Rc::ptr_eq(&view_a, &app.filter_view()));
+        assert!(Arc::ptr_eq(&view_a, &app.filter_view()));
         assert!(Rc::ptr_eq(&coverage_a, &app.coverage()));
         assert!(Rc::ptr_eq(&crumbs_a, &app.breadcrumb()));
         assert!(Rc::ptr_eq(&issues_a, &app.issue_rows()));
@@ -3536,7 +4708,7 @@ mod tests {
         app.set_filter_field(FilterField::Extension, "bin");
         let rows_filtered = app.rows();
         assert!(!Rc::ptr_eq(&rows_a, &rows_filtered));
-        assert!(!Rc::ptr_eq(&view_a, &app.filter_view()));
+        assert!(!Arc::ptr_eq(&view_a, &app.filter_view()));
         assert!(!Rc::ptr_eq(&coverage_a, &app.coverage()));
         let rows_filtered_again = app.rows();
         assert!(Rc::ptr_eq(&rows_filtered, &rows_filtered_again));
@@ -3674,7 +4846,7 @@ mod tests {
         data.tree.finalize();
         data.revision = 1;
         data.phase = ScanPhase::Complete;
-        let data = Arc::new(Mutex::new(data));
+        let data = Arc::new(std::sync::RwLock::new(data));
         let mut app = AppModel::new(2);
         app.data = Some(Arc::clone(&data));
         app.root = Some(PathBuf::from("C:\\fixture"));
@@ -3720,7 +4892,7 @@ mod tests {
 
         // A newer live revision does not invalidate the pinned layout.
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.tree.add_file(root, &[u16::from(b'c')], Some(900));
             d.tree.seal_dir(root);
             d.tree.finalize();
@@ -3750,7 +4922,7 @@ mod tests {
 
         {
             let arc = app.data.as_ref().expect("scan data");
-            let data = lock_data(arc);
+            let data = read_data(arc);
             assert_eq!(
                 path_to(&data.tree, leaf_id),
                 Some(vec![root_id, a_id, b_id, c_id, leaf_id])
@@ -4293,7 +5465,7 @@ mod tests {
         assert_eq!(failed.status_view().phase_label, "Nie udało się");
         let failed_root = {
             let arc = failed.data.as_ref().expect("scan data");
-            let data = lock_data(arc);
+            let data = read_data(arc);
             data.tree.root()
         };
         let mut called = false;
@@ -4304,6 +5476,73 @@ mod tests {
         assert!(!called);
         assert_eq!(failed.message(), Some("Wybierz plik do otwarcia."));
         assert_eq!(app.folder(), Some(root_id));
+    }
+
+    #[test]
+    #[ignore = "Release benchmark on 20 million synthetic files"]
+    fn measure_sort_20m() {
+        use crate::profile::current_memory;
+        let gen_id = ScanId::next();
+        let mut d = ScanData::new(gen_id);
+        let t = &mut d.tree;
+        let root = t.root();
+        let names: Vec<[u16; 10]> = (0..1_000_000u64)
+            .map(|i| {
+                let mut n = i * 7919 % 1_000_000;
+                let mut name = [48u16; 10];
+                name[6..].copy_from_slice(&[46, 98, 105, 110]);
+                for u in name[..6].iter_mut().rev() {
+                    *u += (n % 10) as u16;
+                    n /= 10;
+                }
+                name
+            })
+            .collect();
+        let mut dirs = Vec::new();
+        for i in 0..20 {
+            let dir = t.add_dir(root, &[65 + i]);
+            dirs.push(dir);
+            t.add_mft_files(
+                dir,
+                names.iter().enumerate().map(|(j, n)| {
+                    (
+                        n.as_slice(),
+                        ((j as u64 * 7919) % 4096) * 64,
+                        Default::default(),
+                    )
+                }),
+            );
+            t.seal_dir(dir);
+        }
+        t.seal_dir(root);
+        t.finalize();
+        drop(names);
+        let mut times = Vec::new();
+        let mut checksum = 0u64;
+        for (i, dir) in dirs.into_iter().enumerate() {
+            let view = Filter::default().evaluate_tree(gen_id, 1, 0, &d.tree, dir);
+            if i == 0 {
+                let m = current_memory();
+                println!(
+                    "ws={} peak={}",
+                    m.working_set_bytes, m.peak_working_set_bytes
+                );
+            }
+            let start = std::time::Instant::now();
+            let rows = rows_from(&d, &view);
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(rows.len(), 1_000_000);
+            for r in rows {
+                checksum = checksum.wrapping_mul(31).wrapping_add(r.slot as u64);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "total_ms={} median_ms={} peak={} checksum={checksum}",
+            times.iter().sum::<f64>(),
+            (times[9] + times[10]) / 2.,
+            current_memory().peak_working_set_bytes
+        );
     }
 
     #[test]
@@ -4381,6 +5620,59 @@ mod tests {
         assert_eq!(rows[0].slot, 0);
         assert_eq!(rows[1].id, unknown);
         assert_eq!(rows[1].slot, u32::MAX);
+        for (column, ascending, first) in [
+            (SortColumn::Size, true, known),
+            (SortColumn::Name, true, unknown),
+            (SortColumn::Name, false, known),
+            (SortColumn::Files, false, unknown),
+        ] {
+            let sorted = ordered_rows(&data, &view, RowOrder { column, ascending });
+            assert_eq!(sorted[0].id, first);
+        }
+    }
+
+    #[test]
+    fn first_nonempty_batch_bypasses_empty_preview_throttle() {
+        let generation = ScanId::next();
+        let mut data = ScanData::new(generation);
+        let root = data.tree.root();
+        data.revision = 1;
+        let shared = Arc::new(std::sync::RwLock::new(data));
+        let mut app = AppModel::new(2);
+        app.data = Some(shared.clone());
+        app.generation = Some(generation);
+        app.folder = Some(root);
+        app.root = Some(PathBuf::from("F:\\"));
+        assert!(app.poll());
+        {
+            let mut state = write_data(&shared);
+            state.tree.add_file(root, &[97], Some(64));
+            state.known_bytes = 64;
+            state.revision += 1;
+        }
+        assert!(app.poll());
+        assert_eq!(app.pinned_revision.get(), 2);
+        assert_eq!(read_data(&shared).tree.total(root).known_bytes, Some(64));
+        assert!(app.ensure_layout(900., 600., 1.).is_some());
+        assert!(!app.layout().unwrap().top_level().is_empty());
+    }
+
+    #[test]
+    fn mft_never_expands_a_folder_to_its_volume() {
+        use crate::scan::volume_root;
+        assert!(volume_root(Path::new("F:\\")).is_some());
+        for path in [
+            "F:",
+            "F:\\folder",
+            "\\\\server\\share",
+            "F:relative",
+            "D:\\..\\",
+        ] {
+            assert!(volume_root(Path::new(path)).is_none());
+        }
+        let mut app = AppModel::with_source("F:\\folder", 2);
+        assert!(!app.start_mft());
+        assert!(app.scan_generation().is_none());
     }
 
     #[test]
@@ -4392,7 +5684,7 @@ mod tests {
         data.tree.seal_dir(root);
         data.tree.finalize();
         data.revision = 1;
-        let data = Arc::new(Mutex::new(data));
+        let data = Arc::new(std::sync::RwLock::new(data));
         let mut app = AppModel::new(2);
         app.data = Some(Arc::clone(&data));
         app.root = Some(PathBuf::from("C:\\fixture"));
@@ -4407,7 +5699,7 @@ mod tests {
 
         // A new batch increments the revision, but the view stays pinned.
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.tree.add_file(root, &[u16::from(b'b')], Some(20));
             d.tree.seal_dir(root);
             d.tree.finalize();
@@ -4416,11 +5708,11 @@ mod tests {
         assert!(app.poll());
         assert_eq!(app.pinned_revision.get(), 1);
         assert_eq!(app.row_count(), 1);
-        assert!(Rc::ptr_eq(&first_view, &app.filter_view()));
+        assert!(Arc::ptr_eq(&first_view, &app.filter_view()));
 
         // Another batch inside the interval still does not rebuild the view.
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.tree.add_file(root, &[u16::from(b'c')], Some(30));
             d.tree.seal_dir(root);
             d.tree.finalize();
@@ -4428,7 +5720,7 @@ mod tests {
         }
         assert!(app.poll());
         assert_eq!(app.pinned_revision.get(), 1);
-        assert!(Rc::ptr_eq(&first_view, &app.filter_view()));
+        assert!(Arc::ptr_eq(&first_view, &app.filter_view()));
 
         // Once the interval elapses the pending revision is applied.
         app.last_view_refresh =
@@ -4437,15 +5729,15 @@ mod tests {
         assert_eq!(app.pinned_revision.get(), 3);
         assert_eq!(app.row_count(), 3);
         let refreshed = app.filter_view();
-        assert!(!Rc::ptr_eq(&first_view, &refreshed));
+        assert!(!Arc::ptr_eq(&first_view, &refreshed));
 
         // Polling again without new data keeps the cache.
         assert!(!app.poll());
-        assert!(Rc::ptr_eq(&refreshed, &app.filter_view()));
+        assert!(Arc::ptr_eq(&refreshed, &app.filter_view()));
 
         // Terminal changes refresh immediately even inside the interval.
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.tree.add_file(root, &[u16::from(b'd')], Some(40));
             d.tree.seal_dir(root);
             d.tree.finalize();
@@ -4457,6 +5749,195 @@ mod tests {
         assert_eq!(app.row_count(), 4);
         assert_eq!(app.status_view().phase_label, "Zakończono");
         assert!(!app.poll());
+    }
+
+    /// A finished result with one folder that is too large for a single frame.
+    fn wide_result() -> (Arc<SharedData>, NodeId, NodeId) {
+        let mut data = ScanData::new(ScanId::next());
+        let root = data.tree.root();
+        let wide = data.tree.add_dir(root, &[u16::from(b'w')]);
+        for n in 0..60_000_u64 {
+            let name: Vec<u16> = format!("plik {:05}.bin", n * 7_919 % 60_000)
+                .encode_utf16()
+                .collect();
+            data.tree.add_file(wide, &name, Some(n * 31 % 1_009));
+        }
+        for n in 0..30_u64 {
+            let dir = data
+                .tree
+                .add_dir(root, &[u16::from(b'a') + (n % 26) as u16, n as u16 + 65]);
+            for m in 0..20 {
+                data.tree
+                    .add_file(dir, &[u16::from(b'f'), 65 + m as u16], Some(n * 900 + m));
+            }
+            data.tree.seal_dir(dir);
+        }
+        data.tree.seal_dir(wide);
+        data.tree.seal_dir(root);
+        data.tree.finalize();
+        data.phase = ScanPhase::Complete;
+        data.revision = 1;
+        (Arc::new(SharedData::new(data)), root, wide)
+    }
+
+    fn model_of(data: &Arc<SharedData>, root: NodeId) -> AppModel {
+        let mut app = AppModel::new(2);
+        app.generation = Some(read_data(data).generation);
+        app.data = Some(Arc::clone(data));
+        app.root = Some(PathBuf::from("C:\\fixture"));
+        app.folder = Some(root);
+        app
+    }
+
+    /// Draws frames until nothing is being built.
+    fn settle(app: &mut AppModel) -> LayoutKey {
+        let start = Instant::now();
+        loop {
+            app.poll();
+            let key = app.ensure_layout(900., 600., 1.);
+            if !app.building() {
+                return key.expect("a finished map");
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "the view hangs");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn background_views_match_direct_ones() {
+        let (data, root, wide) = wide_result();
+        let mut direct = model_of(&data, root);
+        let mut late = model_of(&data, root);
+        late.build_in_background();
+        late.view_budget = Duration::ZERO;
+        let last = read_data(&data).tree.children(wide).last().unwrap();
+        type Step<'a> = (&'a str, Box<dyn Fn(&mut AppModel)>);
+        let steps: Vec<Step> = vec![
+            ("start", Box::new(|_| {})),
+            ("open", Box::new(move |app| assert!(app.open_folder(wide)))),
+            (
+                "select",
+                Box::new(move |app| assert!(app.select_node(last))),
+            ),
+            ("name", Box::new(|app| app.sort_rows(SortColumn::Name))),
+            ("reverse", Box::new(|app| app.sort_rows(SortColumn::Name))),
+            (
+                "filter",
+                Box::new(|app| app.set_filter_field(FilterField::Name, "12")),
+            ),
+            (
+                "none",
+                Box::new(|app| app.set_filter_field(FilterField::Name, "brak")),
+            ),
+            ("clear", Box::new(|app| app.clear_filter())),
+            ("allocation", Box::new(|app| app.set_by_allocation(true))),
+            ("size", Box::new(|app| app.set_by_allocation(false))),
+            ("levels", Box::new(|app| app.set_map_levels(2))),
+            ("up", Box::new(|app| assert!(app.go_up()))),
+            ("go to", Box::new(move |app| assert!(app.go_to(last)))),
+        ];
+        for (name, step) in steps {
+            step(&mut direct);
+            step(&mut late);
+            let (expected, actual) = (settle(&mut direct), settle(&mut late));
+            assert_eq!(actual, expected, "{name}");
+            assert_eq!(late.view_cache().rows, direct.view_cache().rows, "{name}");
+            assert_eq!(late.layout(), direct.layout(), "{name}");
+            assert_eq!(late.selection(), direct.selection(), "{name}");
+            assert_eq!(
+                late.selection_row_index(),
+                direct.selection_row_index(),
+                "{name}"
+            );
+            assert_eq!(late.filter_view().matched, direct.filter_view().matched);
+            let tiles = late.layout().unwrap().tiles().to_vec();
+            for tile in tiles {
+                if let TileId::Node(id) = tile.id {
+                    let (ours, full) = (late.tile_meta(id), direct.tile_meta(id));
+                    assert_eq!(ours.unwrap().name, full.unwrap().name);
+                    assert_eq!(ours.unwrap().size_text, full.unwrap().size_text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_view_keeps_the_previous_state_until_it_is_ready() {
+        let (data, root, wide) = wide_result();
+        let mut app = model_of(&data, root);
+        app.build_in_background();
+        settle(&mut app);
+        app.view_budget = Duration::ZERO;
+
+        // A new folder has nothing to show yet.
+        assert!(app.open_folder(wide));
+        assert!(app.loading_list());
+        assert_eq!(app.row_count(), 0);
+        assert_eq!(app.ensure_layout(900., 600., 1.), None);
+        let key = settle(&mut app);
+        assert!(!app.loading_list());
+        assert_eq!(app.row_count(), 60_000);
+
+        // Another order keeps the rows, another filter also keeps the map.
+        let first = app.visible_rows(0..1)[0].id;
+        assert!(app.select_node(first));
+        app.sort_rows(SortColumn::Name);
+        assert!(app.loading_list());
+        assert_eq!(app.visible_rows(0..1)[0].id, first);
+        app.set_filter_field(FilterField::Name, "00001");
+        assert!(app.loading_list());
+        assert_eq!(app.row_count(), 60_000);
+        assert_eq!(app.selection(), Some(Selection::Node(first)));
+        assert_eq!(app.ensure_layout(900., 600., 1.), Some(key));
+        let filtered = settle(&mut app);
+        assert_ne!(filtered, key);
+        assert_eq!(app.row_count(), 1);
+        assert_eq!(app.layout().unwrap().top_level().len(), 1);
+        assert_ne!(app.selection(), Some(Selection::Node(first)));
+
+        // Leaving while a view is being built abandons it.
+        app.clear_filter();
+        assert!(app.go_up());
+        settle(&mut app);
+        assert_eq!(app.row_count(), 31);
+    }
+
+    #[test]
+    fn refreshes_during_a_scan_never_show_a_stand_in() {
+        let (data, root, _) = wide_result();
+        write_data(&data).phase = ScanPhase::Scanning;
+        let mut app = model_of(&data, root);
+        app.build_in_background();
+        settle(&mut app);
+        assert_eq!(app.pinned_revision.get(), 1);
+        let key = app.ensure_layout(900., 600., 1.);
+        for round in 2..5 {
+            {
+                let mut data = write_data(&data);
+                data.tree
+                    .add_file(root, &[u16::from(b'n'), 65 + round as u16], Some(round));
+                data.tree.finalize();
+                data.revision = round;
+                if round == 4 {
+                    data.phase = ScanPhase::Complete;
+                }
+            }
+            app.last_view_refresh = None;
+            app.poll();
+            let start = Instant::now();
+            while app.row_count() != 30 + round as usize {
+                assert!(!app.loading_list());
+                assert!(start.elapsed() < Duration::from_secs(30));
+                app.poll();
+            }
+            assert_eq!(app.pinned_revision.get(), round);
+            // The older map stays until the new one is ready.
+            assert!(app.ensure_layout(900., 600., 1.).is_some());
+        }
+        let last = settle(&mut app);
+        assert_ne!(Some(last), key);
+        assert_eq!(last.data_revision, 4);
+        assert!(!app.is_scanning());
     }
 
     #[test]
@@ -4471,7 +5952,7 @@ mod tests {
         data.tree.seal_dir(root);
         data.tree.finalize();
         data.revision = 1;
-        let data = Arc::new(Mutex::new(data));
+        let data = Arc::new(std::sync::RwLock::new(data));
         let mut app = AppModel::new(2);
         app.data = Some(Arc::clone(&data));
         app.root = Some(PathBuf::from("C:\\fixture"));
@@ -4482,7 +5963,7 @@ mod tests {
         assert_eq!(app.row_count(), 2);
 
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.tree.add_file(root, &[u16::from(b'b')], Some(100));
             d.tree.seal_dir(root);
             d.tree.finalize();
@@ -4505,7 +5986,7 @@ mod tests {
 
         // Navigation pins the revision even while polling is throttled.
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.tree.add_file(root, &[u16::from(b'c')], Some(7));
             d.tree.seal_dir(root);
             d.tree.finalize();
@@ -4521,7 +6002,7 @@ mod tests {
 
         // Selection also pins the revision.
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.tree.add_file(root, &[u16::from(b'd')], Some(4));
             d.tree.seal_dir(root);
             d.tree.finalize();
@@ -4552,7 +6033,7 @@ mod tests {
         data.tree.finalize();
         data.revision = 1;
         data.phase = ScanPhase::Complete;
-        let data = Arc::new(Mutex::new(data));
+        let data = Arc::new(std::sync::RwLock::new(data));
         let mut app = AppModel::new(2);
         app.data = Some(Arc::clone(&data));
         app.root = Some(PathBuf::from("C:\\fixture"));
@@ -4571,7 +6052,7 @@ mod tests {
         assert_eq!(app.status_view().issues, 1);
 
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.issues.push(CoverageIssue {
                 node: second,
                 kind: IssueKind::AccessDenied,
@@ -4593,7 +6074,7 @@ mod tests {
 
         // Same issue count across a refresh reuses the cached rows Rc.
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.revision = 3;
         }
         assert!(app.poll());
@@ -4602,7 +6083,7 @@ mod tests {
         // A different root path invalidates the cached paths.
         app.root = Some(PathBuf::from("D:\\other"));
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.revision = 4;
         }
         assert!(app.poll());
@@ -4614,7 +6095,7 @@ mod tests {
         // Switching to all-drives mode also invalidates the cached rows.
         app.source_mode = SourceMode::Roots(vec![PathBuf::from("C:\\")]);
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.revision = 5;
         }
         assert!(app.poll());
@@ -4633,7 +6114,7 @@ mod tests {
         data.tree.finalize();
         data.revision = 1;
         data.phase = ScanPhase::Complete;
-        let data = Arc::new(Mutex::new(data));
+        let data = Arc::new(std::sync::RwLock::new(data));
         let mut app = AppModel::new(2);
         app.data = Some(Arc::clone(&data));
         app.root = Some(PathBuf::from("C:\\fixture"));
@@ -4645,7 +6126,7 @@ mod tests {
 
         // Live data changed, but the cached details stay on the pinned view.
         {
-            let mut d = lock_data(&data);
+            let mut d = write_data(&data);
             d.tree.add_file(root, &[u16::from(b'b')], Some(90));
             d.tree.seal_dir(root);
             d.tree.finalize();
@@ -4667,5 +6148,240 @@ mod tests {
         assert_eq!(normalized_extension("plik.TxT").as_deref(), Some("TXT"));
         assert_eq!(normalized_extension("plik.ży").as_deref(), Some("ŻY"));
         assert_eq!(normalized_extension("a.ß").as_deref(), Some("SS"));
+    }
+
+    fn known_entry_bytes(tree: &Tree, id: NodeId) -> Option<u64> {
+        if tree.is_dir(id) {
+            tree.total(id).known_bytes
+        } else {
+            tree.file_bytes(id)
+        }
+    }
+
+    #[test]
+    fn borrowed_layout_matches_owned_reference() {
+        let temp = TempDir::new("layout-borrowed");
+        write_file(&temp.path().join("root.bin"), 300);
+        write_file(&temp.path().join("sub").join("large.bin"), 2000);
+        write_file(&temp.path().join("sub").join("small.bin"), 1000);
+        write_file(&temp.path().join("sub").join("inner").join("deep.bin"), 500);
+        write_file(&temp.path().join("other").join("one.bin"), 400);
+        write_file(&temp.path().join("other").join("two.bin"), 400);
+
+        let mut app = scan_model(&temp);
+        let key = app.ensure_layout(1200.0, 900.0, 1.0).expect("layout key");
+        let actual = app.layout().expect("snapshot").clone();
+        let data_arc = app.data.clone().expect("data");
+        let data = read_data(&data_arc);
+        let tree = &data.tree;
+        let root = tree.root();
+        let config = app.layout_config;
+        let owned_top: Vec<NestedItem> = tree
+            .children(root)
+            .filter_map(|id| {
+                let bytes = known_entry_bytes(tree, id)?;
+                (bytes > 0).then(|| NestedItem {
+                    id,
+                    bytes: u128::from(bytes),
+                    name: tree.name(id).to_vec(),
+                    is_dir: tree.is_dir(id),
+                })
+            })
+            .collect();
+        assert!(!owned_top.is_empty());
+        let mut children_of = |dir: NodeId| -> Vec<NestedItem> {
+            tree.children(dir)
+                .filter_map(|id| {
+                    let bytes = known_entry_bytes(tree, id)?;
+                    (bytes > 0).then(|| NestedItem {
+                        id,
+                        bytes: u128::from(bytes),
+                        name: tree.name(id).to_vec(),
+                        is_dir: tree.is_dir(id),
+                    })
+                })
+                .collect()
+        };
+        let expected = crate::layout::compute_nested_layout(
+            key,
+            &owned_top,
+            config,
+            actual.selected(),
+            &mut children_of,
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn borrowed_layout_matches_owned_reference_with_filter() {
+        let temp = TempDir::new("layout-borrowed-filter");
+        write_file(&temp.path().join("big.bin"), 300);
+        write_file(&temp.path().join("sub").join("large.bin"), 2000);
+        write_file(&temp.path().join("sub").join("small.bin"), 50);
+        write_file(&temp.path().join("sub").join("inner").join("deep.bin"), 500);
+
+        let mut app = scan_model(&temp);
+        app.set_filter_field(FilterField::Minimum, "100");
+        let key = app.ensure_layout(1200.0, 900.0, 1.0).expect("layout key");
+        let actual = app.layout().expect("snapshot").clone();
+        let data_arc = app.data.clone().expect("data");
+        let data = read_data(&data_arc);
+        let tree = &data.tree;
+        let root = tree.root();
+        let filter = app.filter.clone();
+        let filter_revision = app.filter_revision;
+        let revision = app.pinned_revision.get();
+        let generation = data.generation;
+        let config = app.layout_config;
+        let owned_top: Vec<NestedItem> = filter
+            .evaluate_tree(generation, revision, filter_revision, tree, root)
+            .matched
+            .iter()
+            .filter_map(|entry| {
+                let bytes = entry.bytes?;
+                (bytes > 0).then(|| NestedItem {
+                    id: entry.id,
+                    bytes: u128::from(bytes),
+                    name: tree.name(entry.id).to_vec(),
+                    is_dir: tree.is_dir(entry.id),
+                })
+            })
+            .collect();
+        let mut children_of = |dir: NodeId| -> Vec<NestedItem> {
+            filter
+                .evaluate_tree(generation, revision, filter_revision, tree, dir)
+                .matched
+                .iter()
+                .filter_map(|entry| {
+                    let bytes = entry.bytes?;
+                    (bytes > 0).then(|| NestedItem {
+                        id: entry.id,
+                        bytes: u128::from(bytes),
+                        name: tree.name(entry.id).to_vec(),
+                        is_dir: tree.is_dir(entry.id),
+                    })
+                })
+                .collect()
+        };
+        let expected = crate::layout::compute_nested_layout(
+            key,
+            &owned_top,
+            config,
+            actual.selected(),
+            &mut children_of,
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn recent_layout_cache_reuses_navigation_and_tracks_selection() {
+        let temp = TempDir::new("layout-cache");
+        write_file(&temp.path().join("root.bin"), 500);
+        write_file(&temp.path().join("a").join("a.bin"), 200);
+        write_file(&temp.path().join("b").join("b.bin"), 100);
+
+        let mut app = scan_model(&temp);
+        let root = app.folder().expect("root folder");
+        let a = find_child(&app, root, "a");
+        let b = find_child(&app, root, "b");
+        let root_file = find_child(&app, root, "root.bin");
+
+        let root_key = app.ensure_layout(800.0, 600.0, 1.0).expect("root layout");
+        let root_tiles = app.layout().unwrap().tiles().to_vec();
+        let root_other = app.layout().unwrap().other().cloned();
+        assert_eq!(app.layout_cache.len(), 1);
+        assert_eq!(app.ensure_layout(800.0, 600.0, 1.0), Some(root_key));
+        assert_eq!(app.layout_cache.len(), 1);
+
+        assert!(app.select_node(root_file));
+        assert!(app.open_folder(a));
+        assert!(app.tile_meta(root_file).is_none());
+        let a_key = app.ensure_layout(800.0, 600.0, 1.0).expect("a layout");
+        assert_ne!(a_key, root_key);
+        assert_eq!(app.layout().unwrap().key(), a_key);
+        assert!(app.open_folder(b));
+        let b_key = app.ensure_layout(800.0, 600.0, 1.0).expect("b layout");
+        assert_ne!(b_key, root_key);
+        assert_ne!(b_key, a_key);
+        assert_eq!(app.layout_cache.len(), 3);
+
+        // Returning to the root through history reuses the cached layout and
+        // applies the restored selection.
+        assert!(app.history_back());
+        assert_eq!(app.folder(), Some(a));
+        assert!(app.history_back());
+        assert_eq!(app.folder(), Some(root));
+        assert_eq!(app.selection(), Some(Selection::Node(root_file)));
+        assert_eq!(app.ensure_layout(800.0, 600.0, 1.0), Some(root_key));
+        let restored = app.layout().expect("restored root snapshot");
+        assert_eq!(restored.key(), root_key);
+        assert_eq!(restored.tiles(), root_tiles.as_slice());
+        assert_eq!(restored.other(), root_other.as_ref());
+        assert_eq!(restored.selected(), Some(root_file));
+        assert_eq!(app.tile_meta(root_file).unwrap().name, "root.bin");
+        assert_eq!(app.tile_meta(a).unwrap().name, "a");
+        assert_eq!(app.layout_cache.len(), 3);
+
+        // The cached copy is re-applied when returning with another selection.
+        assert!(app.select_node(a));
+        assert_eq!(app.layout().unwrap().selected(), Some(a));
+        assert!(app.open_folder(a));
+        let a_key_again = app.ensure_layout(800.0, 600.0, 1.0).expect("cached a");
+        assert_eq!(a_key_again, a_key);
+        assert_eq!(app.layout().unwrap().selected(), None);
+        assert!(app.history_back());
+        assert_eq!(app.selection(), Some(Selection::Node(a)));
+        assert_eq!(app.ensure_layout(800.0, 600.0, 1.0), Some(root_key));
+        assert_eq!(app.layout().unwrap().selected(), Some(a));
+
+        // A configuration change clears the cached layouts.
+        app.set_map_levels(3);
+        assert!(app.layout().is_none());
+        assert!(app.layout_cache.is_empty());
+        app.ensure_layout(800.0, 600.0, 1.0).expect("recomputed");
+        assert_eq!(app.layout_cache.len(), 1);
+    }
+
+    #[test]
+    fn recent_layout_cache_evicts_oldest_and_prunes_stale_keys() {
+        let temp = TempDir::new("layout-cache-evict");
+        let mut dirs = Vec::new();
+        for index in 0..(LAYOUT_CACHE_LIMIT + 2) {
+            let name = format!("d{index}");
+            write_file(&temp.path().join(&name).join("f.bin"), 10 + index);
+            dirs.push(name);
+        }
+        let mut app = scan_model(&temp);
+        let root = app.folder().expect("root folder");
+        let ids: Vec<NodeId> = dirs
+            .iter()
+            .map(|name| find_child(&app, root, name))
+            .collect();
+        app.ensure_layout(800.0, 600.0, 1.0).expect("root layout");
+        assert_eq!(app.layout_cache.len(), 1);
+        for &id in &ids {
+            assert!(app.open_folder(id));
+            app.ensure_layout(800.0, 600.0, 1.0).expect("folder layout");
+            assert!(app.layout_cache.len() <= LAYOUT_CACHE_LIMIT);
+        }
+        let cached_folders: Vec<NodeId> = app
+            .layout_cache
+            .iter()
+            .map(|entry| entry.key.folder)
+            .collect();
+        let expected: Vec<NodeId> = ids[ids.len() - LAYOUT_CACHE_LIMIT..].to_vec();
+        assert_eq!(cached_folders, expected);
+
+        // A new viewport prunes entries from other geometries.
+        app.ensure_layout(900.0, 700.0, 1.0)
+            .expect("other viewport");
+        assert_eq!(app.layout_cache.len(), 1);
+        assert_eq!(app.layout_cache[0].key.width_bits, 900.0_f32.to_bits());
+
+        // A filter change prunes entries from other filter revisions.
+        app.set_filter_field(FilterField::Minimum, "1");
+        app.ensure_layout(900.0, 700.0, 1.0).expect("filtered");
+        assert_eq!(app.layout_cache.len(), 1);
+        assert_eq!(app.layout_cache[0].key.filter_revision, app.filter_revision);
     }
 }

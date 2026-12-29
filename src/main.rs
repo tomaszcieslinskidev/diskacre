@@ -1,8 +1,18 @@
 #[cfg(not(windows))]
 compile_error!("disk-dfs requires Windows");
 
+#[cfg(feature = "gui")]
+mod analysis;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod app;
+#[cfg(feature = "gui")]
+mod branches;
+#[cfg(feature = "gui")]
+mod changes;
+#[cfg(feature = "gui")]
+mod dedup;
+#[cfg(feature = "gui")]
+mod export;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod filter;
 // TODO: wire the golden fixture generator into a CLI harness; until then its
@@ -14,29 +24,35 @@ mod golden;
 mod layout;
 #[cfg(feature = "gui")]
 mod metadata;
+mod mft;
 mod profile;
 mod ram;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod scan;
+#[cfg(feature = "gui")]
+mod settings;
+mod slab;
 #[cfg(feature = "gui")]
 mod smoke;
 mod tree;
 mod tree_scan;
 #[cfg(feature = "gui")]
 mod ui;
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+mod view;
+mod walk;
 mod windows;
 
-use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use tree_scan::{CapturedTree, Issue, Producer};
-use windows::{Cursor, Directory, OpenDirectory};
+use scan::ScanData;
+use walk::{Counter, Tally};
+use windows::Directory;
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -50,337 +66,33 @@ unsafe extern "system" fn console_stop(event: u32) -> i32 {
     }
 }
 
-struct Work {
-    directory: Directory,
-    key: usize,
-}
-
-struct Queue {
-    ready: VecDeque<Work>,
-    active: usize,
-}
-
-struct Pool {
-    state: Mutex<Queue>,
-    changed: Condvar,
-    workers: usize,
-}
-
-struct ActiveJob<'a>(&'a Pool);
-
-impl Drop for ActiveJob<'_> {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
-        state.active -= 1;
-        if state.active == 0 {
-            self.0.changed.notify_all();
+/// Counts entries below `path`, or stores them in a tree when `keep` is set.
+fn scan(path: &Path, workers: usize, keep: bool) -> io::Result<(Tally, Counter, Option<ScanData>)> {
+    let root = Directory::root(path)?;
+    if !keep {
+        let mut counters: Vec<Counter> = (0..workers).map(|_| Counter::default()).collect();
+        let tally = walk::walk(
+            vec![(root, ())],
+            counters.iter_mut().collect(),
+            &CANCELLED,
+            |_| {},
+        );
+        let mut total = Counter::default();
+        for counter in &mut counters {
+            total.merge(counter);
         }
+        return Ok((tally, total, None));
     }
-}
-
-impl Pool {
-    fn new(root: Directory, workers: usize) -> Self {
-        Self {
-            state: Mutex::new(Queue {
-                ready: VecDeque::from([Work {
-                    directory: root,
-                    key: 0,
-                }]),
-                active: 0,
-            }),
-            changed: Condvar::new(),
-            workers,
-        }
-    }
-
-    fn take(&self) -> Option<(ActiveJob<'_>, Work)> {
-        let mut state = self.state.lock().unwrap();
-        loop {
-            if CANCELLED.load(Ordering::Relaxed) {
-                return None;
-            }
-            if let Some(root) = state.ready.pop_front() {
-                state.active += 1;
-                return Some((ActiveJob(self), root));
-            }
-            if state.active == 0 {
-                return None;
-            }
-            state = self.changed.wait(state).unwrap();
-        }
-    }
-
-    // Return the directory to the local DFS when the pool has no spare slot.
-    fn keep_local(&self, work: Work) -> Option<Work> {
-        if self.workers == 1 {
-            return Some(work);
-        }
-        let mut state = self.state.lock().unwrap();
-        if state.active + state.ready.len() >= self.workers {
-            return Some(work);
-        }
-        state.ready.push_back(work);
-        self.changed.notify_one();
-        None
-    }
-
-    fn has_slot(&self) -> bool {
-        if self.workers == 1 {
-            return false;
-        }
-        let state = self.state.lock().unwrap();
-        state.active + state.ready.len() < self.workers
-    }
-}
-
-#[derive(Default)]
-struct Stats {
-    files: u64,
-    directories: u64,
-    bytes: u128,
-    issues: u64,
-    reparse: u64,
-    queries: u64,
-    delegated: u64,
-    workers_used: usize,
-    max_stack: usize,
-    first_file: Option<Duration>,
-    first_issue: Option<String>,
-}
-
-impl Stats {
-    fn issue(&mut self, message: impl FnOnce() -> String) {
-        self.issues += 1;
-        if self.first_issue.is_none() {
-            self.first_issue = Some(message());
-        }
-    }
-
-    fn skip_link(&mut self) {
-        self.reparse += 1;
-        self.issue(|| "directory reparse point skipped".into());
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.files += other.files;
-        self.directories += other.directories;
-        self.bytes += other.bytes;
-        self.issues += other.issues;
-        self.reparse += other.reparse;
-        self.queries += other.queries;
-        self.delegated += other.delegated;
-        self.workers_used += other.workers_used;
-        self.max_stack = self.max_stack.max(other.max_stack);
-        if let Some(time) = other.first_file {
-            self.first_file = Some(self.first_file.map_or(time, |first| first.min(time)));
-        }
-        if self.first_issue.is_none() {
-            self.first_issue = other.first_issue;
-        }
-    }
-}
-
-struct Frame {
-    work: Work,
-    cursor: Cursor,
-}
-
-fn walk(
-    pool: &Pool,
-    root: Work,
-    stats: &mut Stats,
-    start: Instant,
-    mut capture: Option<&mut Producer<'_>>,
-) -> io::Result<()> {
-    let mut free: Vec<Cursor> = Vec::new();
-    let mut stack = vec![Frame {
-        work: root,
-        cursor: Cursor::new(),
-    }];
-    stats.directories += 1;
-    stats.max_stack = stats.max_stack.max(1);
-    while let Some(frame) = stack.last_mut() {
-        if CANCELLED.load(Ordering::Relaxed) {
-            break;
-        }
-        let key = frame.work.key;
-        let entry = match frame.cursor.next(&frame.work.directory, &mut stats.queries) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => {
-                if let Some(capture) = capture.as_deref_mut() {
-                    capture.seal(key)?;
-                }
-                if let Some(frame) = stack.pop() {
-                    free.push(frame.cursor);
-                }
-                continue;
-            }
-            Err(error) => {
-                stats.issue(|| format!("directory enumeration: {error}"));
-                if let Some(capture) = capture.as_deref_mut() {
-                    capture.gap(key, Issue::from_error(&error))?;
-                }
-                if let Some(frame) = stack.pop() {
-                    free.push(frame.cursor);
-                }
-                continue;
-            }
-        };
-        if matches!(entry.name, [46] | [46, 46]) {
-            continue;
-        }
-        if !entry.directory {
-            stats.first_file.get_or_insert_with(|| start.elapsed());
-            stats.files += 1;
-            let len = u64::try_from(entry.len).ok();
-            if let Some(len) = len {
-                stats.bytes += u128::from(len);
-            } else {
-                stats.issue(|| "negative file length".into());
-            }
-            if let Some(capture) = capture.as_deref_mut() {
-                capture.file(key, entry.name, len)?;
-            }
-            continue;
-        }
-        if entry.reparse {
-            stats.skip_link();
-            if let Some(capture) = capture.as_deref_mut() {
-                capture.skipped(key, entry.name, Issue::REPARSE)?;
-            }
-            continue;
-        }
-        let child = match frame.work.directory.child(entry.name) {
-            Ok(OpenDirectory::Ready(child)) => Ok(child),
-            Ok(OpenDirectory::Reparse) => {
-                stats.skip_link();
-                Err(Issue::REPARSE)
-            }
-            Err(error) => {
-                stats.issue(|| format!("opening a child directory: {error}"));
-                Err(Issue::from_error(&error))
-            }
-        };
-        match child {
-            Ok(child) => {
-                let local = if let Some(capture) = capture.as_deref_mut() {
-                    let work = Work {
-                        directory: child,
-                        key: capture.directory(key, entry.name)?,
-                    };
-                    if pool.has_slot() {
-                        // Publish the directory before another worker can emit its children.
-                        capture.flush()?;
-                        pool.keep_local(work)
-                    } else {
-                        Some(work)
-                    }
-                } else {
-                    pool.keep_local(Work {
-                        directory: child,
-                        key: 0,
-                    })
-                };
-                if let Some(local) = local {
-                    stats.directories += 1;
-                    let mut cursor = free.pop().unwrap_or_else(Cursor::new);
-                    cursor.reset();
-                    stack.push(Frame {
-                        work: local,
-                        cursor,
-                    });
-                    stats.max_stack = stats.max_stack.max(stack.len());
-                } else {
-                    stats.delegated += 1;
-                }
-            }
-            Err(issue) => {
-                if let Some(capture) = capture.as_deref_mut() {
-                    capture.skipped(key, entry.name, issue)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn worker(pool: &Pool, start: Instant, mut capture: Option<Producer<'_>>) -> io::Result<Stats> {
-    let mut stats = Stats::default();
-    while let Some((_job, root)) = pool.take() {
-        stats.workers_used = 1;
-        if let Err(error) = walk(pool, root, &mut stats, start, capture.as_mut()) {
-            if error.kind() == io::ErrorKind::Interrupted && CANCELLED.load(Ordering::Relaxed) {
-                return Ok(stats);
-            }
-            return Err(error);
-        }
-    }
-    if let Some(capture) = capture.as_mut()
-        && let Err(error) = capture.flush()
-        && !(error.kind() == io::ErrorKind::Interrupted && CANCELLED.load(Ordering::Relaxed))
-    {
-        return Err(error);
-    }
-    Ok(stats)
-}
-
-fn scan(
-    path: &Path,
-    workers: usize,
-    start: Instant,
-    capture_tree: bool,
-) -> io::Result<(Stats, Option<CapturedTree>)> {
-    let pool = Pool::new(Directory::root(path)?, workers);
-    let next_key = AtomicUsize::new(1);
-    thread::scope(|scope| {
-        let (sender, reducer) = if capture_tree {
-            let (sender, receiver) = crossbeam_channel::bounded(workers * 2);
-            let reducer = thread::Builder::new()
-                .name("disk-tree".into())
-                .spawn_scoped(scope, move || tree_scan::reduce(receiver))?;
-            (Some(sender), Some(reducer))
-        } else {
-            (None, None)
-        };
-        let mut handles = Vec::with_capacity(workers);
-        for id in 0..workers {
-            let pool = &pool;
-            let name = format!("disk-io-{id}");
-            let capture = sender
-                .as_ref()
-                .map(|sender| Producer::new(sender.clone(), &next_key, &CANCELLED));
-            handles.push(
-                thread::Builder::new()
-                    .name(name)
-                    .spawn_scoped(scope, move || worker(pool, start, capture))?,
-            );
-        }
-        drop(sender);
-        let mut result = Stats::default();
-        let mut worker_error = None;
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(stats)) => result.merge(stats),
-                Ok(Err(error)) => {
-                    worker_error.get_or_insert(error);
-                }
-                Err(_) => {
-                    worker_error.get_or_insert_with(|| io::Error::other("I/O worker panicked"));
-                }
-            }
-        }
-        let tree = reducer
-            .map(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| io::Error::other("tree reducer panicked"))
-            })
-            .transpose()?;
-        if let Some(error) = worker_error {
-            return Err(error);
-        }
-        Ok((result, tree))
-    })
+    let (tally, data) = scan::capture(root, workers, &CANCELLED);
+    let of_kind = |kind| data.issues.iter().filter(|i| i.kind == kind).count() as u64;
+    let counter = Counter {
+        files: data.files,
+        bytes: data.known_bytes,
+        issues: data.issues.len() as u64,
+        reparse: of_kind(scan::IssueKind::Reparse),
+        ..Counter::default()
+    };
+    Ok((tally, counter, Some(data)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -394,6 +106,9 @@ enum Mode {
 const USAGE: &str = concat!(
     "disk-dfs [--tree | --gui] [--workers N] [ROOT]\n",
     "       disk-dfs --smoke\n",
+    "       disk-dfs --mft <DRIVE>\n",
+    "       disk-dfs --mft-read <DRIVE>\n",
+    "       disk-dfs --mft-ram <DRIVE>\n",
     "       disk-dfs --golden BASE [--variant complete|gap|reparse] [--seed N]\n",
     "       disk-dfs --scale BASE ENTRIES [--seed N]\n",
     "       disk-dfs --profile ROOT [--repeats N] [--workers N]\n",
@@ -507,6 +222,9 @@ fn main() -> ExitCode {
             Some("--scale") => return scale_mode(args),
             Some("--profile") => return profile_mode(args),
             Some("--profile-cancel") => return profile_cancel_mode(args),
+            Some("--mft") => return mft_mode(args, None),
+            Some("--mft-read") => return mft_mode(args, Some(mft::benchmark_read)),
+            Some("--mft-ram") => return mft_mode(args, Some(mft::benchmark_ram)),
             _ => {}
         }
     }
@@ -556,7 +274,7 @@ fn main() -> ExitCode {
         eprintln!("Control handler: {}", io::Error::last_os_error());
         return ExitCode::FAILURE;
     }
-    let (stats, mut tree) = match scan(&path, workers, start, mode == Mode::Tree) {
+    let (tally, stats, data) = match scan(&path, workers, mode == Mode::Tree) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("Scan failed: {error}");
@@ -564,36 +282,34 @@ fn main() -> ExitCode {
         }
     };
     let cancelled = CANCELLED.load(Ordering::Relaxed);
-    if let Some(tree) = tree.as_mut() {
-        tree.finish(cancelled);
-    }
     let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
     let first = stats.first_file.map_or_else(
         || "null".into(),
-        |time| format!("{:.3}", time.as_secs_f64() * 1_000.0),
+        |time| format!("{:.3}", (time - start).as_secs_f64() * 1_000.0),
     );
-    let tree_json = tree.as_ref().map_or_else(String::new, |tree| {
-        format!(",\"tree\":{}", tree_scan::summary(tree, &path))
+    let tree_json = data.as_ref().map_or_else(String::new, |data| {
+        let summary = tree_scan::summary(&data.tree, &data.issues, &path);
+        format!(",\"tree\":{summary}")
     });
     println!(
         concat!(
             "{{\"workers\":{},\"files\":{},\"directories\":{},\"bytes\":{},",
             "\"issues\":{},\"reparse_skipped\":{},\"elapsed_ms\":{:.3},",
             "\"first_file_ms\":{},\"queries\":{},\"delegated\":{},\"workers_used\":{},",
-            "\"max_local_depth\":{},\"cancelled\":{}{}}}"
+            "\"max_queued\":{},\"cancelled\":{}{}}}"
         ),
         workers,
         stats.files,
-        stats.directories,
+        tally.directories,
         stats.bytes,
         stats.issues,
         stats.reparse,
         elapsed_ms,
         first,
-        stats.queries,
-        stats.delegated,
-        stats.workers_used,
-        stats.max_stack,
+        tally.queries,
+        tally.delegated,
+        tally.workers_used,
+        tally.max_queued,
         cancelled,
         tree_json,
     );
@@ -601,6 +317,112 @@ fn main() -> ExitCode {
         eprintln!("Sample coverage issue: {message}");
     }
     if cancelled {
+        ExitCode::from(130)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+type MftBench = fn(mft::DriveLetter, &dyn Fn() -> bool) -> Result<serde_json::Value, mft::MftError>;
+fn mft_mode(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    bench: Option<MftBench>,
+) -> ExitCode {
+    let argument = match (args.next(), args.next()) {
+        (Some(argument), None) => argument,
+        (None, _) => {
+            eprintln!("missing drive for --mft; usage: {USAGE}");
+            return ExitCode::from(2);
+        }
+        (Some(_), Some(_)) => {
+            eprintln!("unexpected argument after --mft <DRIVE>; usage: {USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let drive = match mft::parse_drive_argument(&argument) {
+        Ok(drive) => drive,
+        Err(message) => {
+            eprintln!("{message}; usage: {USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    // The handler only sets an atomic value and stays registered until exit.
+    if unsafe { SetConsoleCtrlHandler(Some(console_stop), 1) } == 0 {
+        eprintln!("Control handler: {}", io::Error::last_os_error());
+        return ExitCode::FAILURE;
+    }
+    if let Some(run) = bench {
+        return match run(drive, &|| CANCELLED.load(Ordering::Relaxed)) {
+            Ok(result) => {
+                println!("{result}");
+                ExitCode::SUCCESS
+            }
+            Err(_) if CANCELLED.load(Ordering::Relaxed) => ExitCode::from(130),
+            Err(error) => {
+                eprintln!("{}", error.message());
+                ExitCode::from(error.exit_code())
+            }
+        };
+    }
+    let start = Instant::now();
+    let report = match mft::scan(drive, &|| CANCELLED.load(Ordering::Relaxed)) {
+        Ok(report) => report,
+        Err(_) if CANCELLED.load(Ordering::Relaxed) => return ExitCode::from(130),
+        Err(error) => {
+            eprintln!("{}", error.message());
+            return ExitCode::from(error.exit_code());
+        }
+    };
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let stats = report.stats;
+    let root = report.tree.root();
+    let dir_stats = report.tree.dir_stats(root);
+    let files = dir_stats.map_or(0, |stats| stats.files);
+    let directories = dir_stats.map_or(1, |stats| stats.folders.saturating_add(1));
+    let bytes = dir_stats.map_or(0, |stats| stats.bytes);
+    let complete = mft::is_complete(&report.tree, &stats);
+    let memory = profile::current_memory();
+    let tree_json = tree_scan::summary(&report.tree, &[], Path::new(&report.volume));
+    let volume_json = serde_json::to_string(&report.volume).unwrap_or_else(|_| "\"\"".into());
+    println!(
+        concat!(
+            "{{\"mode\":\"mft\",\"volume\":{},\"elapsed_ms\":{:.3},",
+            "\"files\":{},\"directories\":{},\"bytes\":{},\"issues\":{},",
+            "\"reparse_skipped\":{},\"records_total\":{},\"in_use\":{},\"free\":{},",
+            "\"extensions\":{},\"attr_list\":{},\"orphans\":{},\"invalid\":{},",
+            "\"workers\":{},\"worker_read_ms\":{:.3},\"worker_parse_ms\":{:.3},",
+            "\"worker_resolve_ms\":0.0,\"extension_hits\":{},\"extension_reads\":{},\"resolve_ms\":{:.3},\"wait_ms\":{:.3},\"build_ms\":{:.3},",
+            "\"peak_working_set_bytes\":{},\"working_set_bytes\":{},",
+            "\"complete\":{},\"tree\":{}}}"
+        ),
+        volume_json,
+        elapsed_ms,
+        files,
+        directories,
+        bytes,
+        stats.issues,
+        stats.reparse_skipped,
+        stats.records_total,
+        stats.in_use,
+        stats.free,
+        stats.extensions,
+        stats.attr_list,
+        stats.orphans,
+        stats.invalid,
+        report.timings.workers,
+        report.timings.read.as_secs_f64() * 1000.0,
+        report.timings.parse.as_secs_f64() * 1000.0,
+        report.timings.extension_hits,
+        report.timings.extension_reads,
+        report.timings.resolve.as_secs_f64() * 1000.0,
+        report.timings.wait.as_secs_f64() * 1000.0,
+        report.timings.build.as_secs_f64() * 1000.0,
+        memory.peak_working_set_bytes,
+        memory.working_set_bytes,
+        complete,
+        tree_json,
+    );
+    if stats.cancelled {
         ExitCode::from(130)
     } else {
         ExitCode::SUCCESS
@@ -1004,5 +826,10 @@ mod tests {
         assert!(parse(&["--help"]).unwrap().is_none());
         assert_eq!(parsed(&["--smoke"]), (1, PathBuf::new(), Mode::Smoke));
         assert!(parse(&["--smoke", "extra"]).is_err());
+    }
+
+    #[test]
+    fn usage_lists_mft_mode() {
+        assert!(USAGE.contains("disk-dfs --mft <DRIVE>"));
     }
 }

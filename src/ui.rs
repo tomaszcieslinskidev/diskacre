@@ -5,28 +5,40 @@
 //! issues, status bar) and forwards clicks and keys to the model. No disk I/O
 //! happens here.
 
+mod commands;
+#[cfg(all(test, feature = "gui-test"))]
+mod headless;
+mod panels;
+mod reports;
+use commands::{Command, Toggle};
+use panels::Divider;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, Edges, ElementId, FocusHandle, FontWeight,
-    Hsla, KeyDownEvent, MouseMoveEvent, Pixels, Render, Role, ScrollStrategy, SharedString,
-    Stateful, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
-    canvas, div, fill, point, prelude::*, px, rgb, size, transparent_black, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Div, Edges, ElementId, FocusHandle,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Render, Role, ScrollStrategy, SharedString, Stateful, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, canvas, div, fill, point,
+    prelude::*, px, rgb, size, transparent_black, uniform_list,
 };
 
 use crate::app::{
-    AppModel, Focus, IssueRow, MAX_MAP_LEVELS, Row, Selection, ViewMode, format_bytes,
-    format_count, normalized_extension,
+    AppModel, Crumb, Focus, IssueRow, MAX_MAP_LEVELS, Row, Selection, StatusView, ViewMode,
+    format_bytes, format_count, normalized_extension,
 };
-use crate::filter::{Details, DetailsSubject, SizeState};
-use crate::layout::{LayoutKey, NestedSnapshot, Rect, TileId};
-use crate::scan::ScanPhase;
+use crate::filter::{Details, DetailsSubject, FilterView, Share, SizeState};
+use crate::layout::{NestedSnapshot, Rect, TileId};
+use crate::scan::{ScanId, ScanPhase};
+use crate::settings::{Columns, Settings};
 use crate::tree::NodeId;
 use crate::windows::local_drives;
 
@@ -34,8 +46,8 @@ use crate::windows::local_drives;
 const CANVAS: u32 = 0x13171B;
 const PANEL: u32 = 0x262B31;
 const SURFACE: u32 = 0x191D21;
-const LINE: u32 = 0x151A20;
-const LINE_STRONG: u32 = 0x474F57;
+const LINE: u32 = 0x394550;
+const LINE_STRONG: u32 = 0x586776;
 const EDGE: u32 = 0xD5E8FB;
 const INK: u32 = 0xEDF1F5;
 const INK_SOFT: u32 = 0xDFE7F0;
@@ -43,8 +55,8 @@ const INK_MUTED: u32 = 0xC7CFD6;
 const INK_DIM: u32 = 0xB1BCC7;
 const BUTTON: u32 = 0x323941;
 const BUTTON_HOVER: u32 = 0x414A53;
-const HOVER: u32 = 0x394550;
-const ROW_ACTIVE: u32 = 0x334E67;
+const HOVER: u32 = 0x303E4B;
+const ROW_ACTIVE: u32 = 0x254967;
 const LINK: u32 = 0x90C8F5;
 const ERROR: u32 = 0xFF9985;
 const WARNING: u32 = 0xFFCB83;
@@ -53,14 +65,14 @@ const PRIMARY_HOVER: u32 = 0xFFFFFF;
 const FOLDER_FILL: u32 = 0x805B39;
 const SELECTED_EDGE: u32 = 0xFFDA84;
 const GROUP_FILL: u32 = 0x43515E;
-const FILL_ARCHIVE: u32 = 0x315675;
+const FILL_ARCHIVE: u32 = 0x75518B;
 const FILL_VIDEO: u32 = 0x32648B;
-const FILL_IMAGE: u32 = 0x32627D;
-const FILL_AUDIO: u32 = 0x364F78;
-const FILL_DOCUMENT: u32 = 0x2E5275;
-const FILL_CODE: u32 = 0x284C6A;
-const FILL_APPLICATION: u32 = 0x375979;
-const FILL_OTHER: u32 = 0x2D587B;
+const FILL_IMAGE: u32 = 0x246C65;
+const FILL_AUDIO: u32 = 0x92475C;
+const FILL_DOCUMENT: u32 = 0x526498;
+const FILL_CODE: u32 = 0x46683E;
+const FILL_APPLICATION: u32 = 0x8B503E;
+const FILL_OTHER: u32 = 0x45596B;
 
 const SANS: &str = "IBM Plex Sans";
 const MONO: &str = "JetBrains Mono NL";
@@ -75,10 +87,14 @@ const FONT_FILES: [&[u8]; 7] = [
     include_bytes!("../assets/fonts/JetBrainsMonoNL-SemiBoldItalic.ttf"),
 ];
 
+/// Rows skipped by Page Up and Page Down.
+const PAGE_ROWS: isize = 20;
 const POLL_ACTIVE: Duration = Duration::from_millis(100);
 const POLL_IDLE: Duration = Duration::from_millis(250);
-const MAX_MAP_LABELS: usize = 192;
+const MAX_MAP_LABELS: usize = 256;
 const MAP_HOVER_DELAY: Duration = Duration::from_millis(20);
+const NOTICE_TIME: Duration = Duration::from_secs(6);
+const SAVE_INTERVAL: Duration = Duration::from_secs(3);
 const LIST_HOVER_DELAY: Duration = Duration::from_millis(250);
 
 fn popup_origin((x, y): (f32, f32), width: f32, height: f32, w: f32, h: f32) -> (f32, f32) {
@@ -94,16 +110,16 @@ fn popup_origin((x, y): (f32, f32), width: f32, height: f32, w: f32, h: f32) -> 
 }
 
 // Fixed layout dimensions shared by the renderer and the map geometry.
-const TOP_BAR_HEIGHT: f32 = 40.0;
+const TOP_BAR_HEIGHT: f32 = 36.0;
 const TOOLBAR_HEIGHT: f32 = 36.0;
-const FILTER_BAR_HEIGHT: f32 = 38.0;
+const PIN_BAR_HEIGHT: f32 = 26.0;
+const FILTER_BAR_HEIGHT: f32 = 34.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
-const DETAILS_WIDTH: f32 = 296.0;
 const ISSUES_HEIGHT: f32 = 150.0;
-const LIST_ROW_HEIGHT: f32 = 25.0;
-const LIST_HEADER_HEIGHT: f32 = 32.0;
-const SELECTION_HEIGHT: f32 = 34.0;
-const MAP_INSET: f32 = 4.0;
+const LIST_ROW_HEIGHT: f32 = 24.0;
+const LIST_HEADER_HEIGHT: f32 = 26.0;
+const LEGEND_HEIGHT: f32 = 26.0;
+const SELECTION_HEIGHT: f32 = 30.0;
 const MESSAGE_BAR_HEIGHT: f32 = 26.0;
 
 fn color(hex: u32) -> Hsla {
@@ -119,18 +135,33 @@ pub(crate) fn run(path: PathBuf, workers: usize) -> ExitCode {
         if let Err(error) = cx.text_system().add_fonts(fonts) {
             eprintln!("fonts: {error}");
         }
-        let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
+        // Benchmark runs keep their fixed layout and never touch user files.
+        let store = std::env::var_os("DISK_GUI_PROFILE")
+            .is_none()
+            .then(Settings::directory)
+            .flatten();
+        let settings = store.as_deref().map_or_else(
+            || Settings {
+                view: ViewMode::Map,
+                tree_open: false,
+                ..Settings::default()
+            },
+            Settings::load,
+        );
+        let bounds = window_bounds(&settings, cx);
         let window = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.), px(600.))),
+                window_bounds: Some(bounds),
+                window_min_size: Some(size(px(760.), px(480.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Analizator dysku".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| AppView::new(path, workers, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| AppView::new(path, workers, (settings, store), window, cx))
+            },
         );
         cx.spawn(async move |cx| {
             if let Err(error) = window.await {
@@ -155,10 +186,379 @@ pub(crate) fn run(path: PathBuf, workers: usize) -> ExitCode {
     }
 }
 
+/// Restores the last window, unless its display is no longer connected.
+fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
+    let saved = settings.window.map(|[x, y, w, h]| Bounds {
+        origin: point(px(x), px(y)),
+        size: size(px(w), px(h)),
+    });
+    let visible = saved.filter(|bounds| {
+        // The title bar has to stay reachable.
+        let grip = point(
+            bounds.origin.x + bounds.size.width / 2.,
+            bounds.origin.y + px(12.),
+        );
+        cx.displays().iter().any(|d| d.bounds().contains(&grip))
+    });
+    let bounds = visible.unwrap_or_else(|| Bounds::centered(None, size(px(1240.), px(800.)), cx));
+    if settings.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
+}
+
+fn drive_usage(root: &str) -> Option<(u64, u64)> {
+    let path: Vec<_> = root.encode_utf16().chain([0]).collect();
+    let (mut total, mut free) = (0, 0);
+    // SAFETY: NUL terminated local root and two writable u64 outputs.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            std::ptr::null_mut(),
+            &mut total,
+            &mut free,
+        )
+    };
+    (ok != 0 && total > 0 && free <= total).then_some((total, free))
+}
+
+struct DriveButton {
+    usage: Option<(u64, u64)>,
+    name: String,
+    label: SharedString,
+    aria: SharedString,
+}
+
+impl DriveButton {
+    fn new(name: String) -> Self {
+        let aria = SharedString::from(format!("Ustaw źródło na {name}"));
+        let label = SharedString::new(&name);
+        Self {
+            name,
+            label,
+            aria,
+            usage: None,
+        }
+    }
+}
+
+struct CrumbButton {
+    id: NodeId,
+    label: SharedString,
+    aria: SharedString,
+}
+
+/// Cached breadcrumb labels and aria text for the toolbar.
+struct ToolbarCrumbs {
+    breadcrumb: Rc<Vec<Crumb>>,
+    path_text: Option<SharedString>,
+    crumbs: Vec<CrumbButton>,
+}
+
+impl ToolbarCrumbs {
+    fn matches(&self, breadcrumb: &Rc<Vec<Crumb>>) -> bool {
+        if breadcrumb.is_empty() {
+            Rc::ptr_eq(&self.breadcrumb, breadcrumb)
+        } else {
+            toolbar_crumbs_match(&self.crumbs, breadcrumb)
+        }
+    }
+
+    fn build(model: &AppModel, breadcrumb: Rc<Vec<Crumb>>) -> Self {
+        let path_text = if breadcrumb.is_empty() {
+            let text = model.path_text();
+            (!text.is_empty()).then(|| SharedString::from(text))
+        } else {
+            None
+        };
+        let last = breadcrumb.len().saturating_sub(1);
+        let crumbs = breadcrumb
+            .iter()
+            .enumerate()
+            .map(|(index, crumb)| {
+                let label = SharedString::new(&crumb.label);
+                let aria = if index == last {
+                    SharedString::default()
+                } else {
+                    SharedString::from(format!("Przejdź do folderu {label}"))
+                };
+                CrumbButton {
+                    id: crumb.id,
+                    label,
+                    aria,
+                }
+            })
+            .collect();
+        Self {
+            breadcrumb,
+            path_text,
+            crumbs,
+        }
+    }
+}
+
+fn toolbar_crumbs_match(cached: &[CrumbButton], breadcrumb: &[Crumb]) -> bool {
+    cached.len() == breadcrumb.len()
+        && cached
+            .iter()
+            .zip(breadcrumb.iter())
+            .all(|(view, crumb)| view.id == crumb.id && view.label.as_str() == crumb.label)
+}
+
+struct FilterSummaryCache {
+    view: Arc<FilterView>,
+    active: bool,
+    text: SharedString,
+}
+
+struct FilterBarCache {
+    summary: SharedString,
+    error: Option<String>,
+    active: bool,
+    matched_empty: bool,
+    unresolved_empty: bool,
+    text: SharedString,
+    is_error: bool,
+}
+
+/// Formatted status-bar strings shared by the top bar and status bar.
+struct StatusTexts {
+    view: Rc<StatusView>,
+    phase_label: SharedString,
+    detail: SharedString,
+    files: SharedString,
+    directories: SharedString,
+}
+
+impl StatusTexts {
+    fn build(view: Rc<StatusView>) -> Self {
+        let phase_label = SharedString::new(&view.phase_label);
+        let detail = SharedString::new(&view.detail);
+        let files = SharedString::from(format_count(view.files));
+        let directories = SharedString::from(format_count(view.directories));
+        Self {
+            view,
+            phase_label,
+            detail,
+            files,
+            directories,
+        }
+    }
+}
+
+#[derive(Default)]
+struct StatusLineCache {
+    elapsed: Option<String>,
+    label: SharedString,
+    aria_status: Option<Rc<StatusView>>,
+    aria_valid: bool,
+    aria: SharedString,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SelectionKey {
+    generation: Option<ScanId>,
+    folder: Option<NodeId>,
+    subject: DetailsSubject,
+    size: SizeState,
+    share: Option<Share>,
+}
+
+struct SelectionText {
+    key: SelectionKey,
+    path: SharedString,
+    info: SharedString,
+}
+
+impl SelectionText {
+    fn build(details: &Details, key: SelectionKey) -> Self {
+        Self {
+            key,
+            path: SharedString::from(details.display_path()),
+            info: SharedString::from(selection_info_text(details.size, details.share)),
+        }
+    }
+}
+
+/// Derived strings for the details panel, rebuilt when the details projection changes.
+struct DetailsText {
+    generation: Option<ScanId>,
+    folder: Option<NodeId>,
+    subject: DetailsSubject,
+    is_dir: bool,
+    source_name: String,
+    reason: Option<String>,
+    size: SizeState,
+    share: Option<Share>,
+    name: SharedString,
+    kind: &'static str,
+    extension: Option<SharedString>,
+    fill: u32,
+    known_size: Option<SharedString>,
+    reason_line: Option<SharedString>,
+    share_line: Option<SharedString>,
+    open_file_aria: Option<SharedString>,
+    open_folder_aria: Option<SharedString>,
+}
+
+impl DetailsText {
+    fn matches(
+        &self,
+        generation: Option<ScanId>,
+        folder: Option<NodeId>,
+        details: &Details,
+    ) -> bool {
+        self.generation == generation
+            && self.folder == folder
+            && self.subject == details.subject
+            && self.is_dir == details.is_dir
+            && self.source_name == details.name
+            && self.reason == details.reason
+            && self.size == details.size
+            && self.share == details.share
+    }
+
+    fn build(
+        model: &AppModel,
+        generation: Option<ScanId>,
+        folder: Option<NodeId>,
+        details: &Details,
+    ) -> Self {
+        let name: SharedString = if details.name.is_empty() {
+            match details.subject {
+                DetailsSubject::Node(id) => model
+                    .node_name(id)
+                    .filter(|name| !name.is_empty())
+                    .map_or_else(
+                        || SharedString::new_static("(katalog główny)"),
+                        SharedString::from,
+                    ),
+                DetailsSubject::Issue(_) => SharedString::new_static("(katalog główny)"),
+            }
+        } else {
+            SharedString::new(&details.name)
+        };
+        let (kind, extension) = match details.subject {
+            DetailsSubject::Issue(_) => ("Luka pokrycia", None),
+            DetailsSubject::Node(_) => {
+                let (_, extension) = details_kind_badge(&name, details.is_dir);
+                let kind = if details.is_dir { "Katalog" } else { "Plik" };
+                (kind, extension.map(SharedString::from))
+            }
+        };
+        let fill = tile_fill(false, false, 0, &name);
+        let known_size = match details.size {
+            SizeState::Known(bytes) => Some(SharedString::from(format_bytes(u128::from(bytes)))),
+            SizeState::Unknown | SizeState::Overflow => None,
+        };
+        let reason_line = details
+            .reason
+            .as_ref()
+            .map(|reason| SharedString::from(format!("Powód: {reason}")));
+        let share_line = details
+            .share
+            .map(|share| SharedString::from(share_caption(share)));
+        let open_file_aria = match details.subject {
+            DetailsSubject::Node(_) if !details.is_dir => Some(SharedString::from(format!(
+                "Otwórz plik {name} w domyślnej aplikacji"
+            ))),
+            _ => None,
+        };
+        let open_folder_aria = match details.subject {
+            DetailsSubject::Node(id) if details.is_dir && folder != Some(id) => {
+                Some(SharedString::from(format!("Otwórz folder {name}")))
+            }
+            _ => None,
+        };
+        Self {
+            generation,
+            folder,
+            subject: details.subject,
+            is_dir: details.is_dir,
+            source_name: details.name.clone(),
+            reason: details.reason.clone(),
+            size: details.size,
+            share: details.share,
+            name,
+            kind,
+            extension,
+            fill,
+            known_size,
+            reason_line,
+            share_line,
+            open_file_aria,
+            open_folder_aria,
+        }
+    }
+}
+
+/// Per-row base aria labels for one cached visible range.
+struct RowAriaCache {
+    rows: Rc<Vec<Row>>,
+    base: HashMap<NodeId, SharedString>,
+    selected: Option<(NodeId, SharedString)>,
+}
+
+/// Highlighted group of files on the map and in the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Spotlight {
+    /// Default fill of a category, a folder or the remainder group.
+    Category(u32),
+    /// Upper-case extension without the dot.
+    Extension(String),
+}
+
+impl Spotlight {
+    fn covers(&self, category: u32, extension: u64) -> bool {
+        match self {
+            Self::Category(key) => *key == category,
+            Self::Extension(name) => extension == extension_key(name),
+        }
+    }
+}
+
+/// Compact key comparing extensions regardless of letter case.
+fn extension_key(extension: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    for ch in extension.chars().flat_map(char::to_uppercase) {
+        ch.hash(&mut hash);
+    }
+    hash.finish() | 1
+}
+
 struct AppView {
+    settings: Settings,
+    /// Folder of the settings, absent in benchmark runs.
+    store: Option<PathBuf>,
+    saved: Settings,
+    elevated: bool,
+    branches: crate::branches::Branches,
+    tree_scroll: UniformListScrollHandle,
+    tree_folder: Option<NodeId>,
+    tree_generation: Option<ScanId>,
+    drag: Option<panels::Drag>,
+    menu: Option<commands::Menu>,
+    /// Entries the open menu refers to.
+    targets: Vec<NodeId>,
+    dialog: Option<commands::Dialog>,
+    export: Option<commands::ExportJob>,
+    notice: Option<SharedString>,
+    notice_since: Option<std::time::Instant>,
+    structure: u64,
+    recorded: Option<ScanId>,
+    spotlight: Option<Spotlight>,
+    report: Option<reports::Panel>,
+    baseline: Option<std::sync::Arc<crate::changes::Snapshot>>,
+    alternate_baseline: Option<std::sync::Arc<crate::changes::Snapshot>>,
+    deep_changes: bool,
     model: AppModel,
+    awaiting_view: bool,
+    first_paint: Rc<Cell<Option<std::time::Instant>>>,
+    paint_generation: Option<crate::scan::ScanId>,
     focus_handle: FocusHandle,
-    drives: Vec<String>,
+    drives: Vec<DriveButton>,
     list_scroll: UniformListScrollHandle,
     list_folder: Option<NodeId>,
     issues_scroll: UniformListScrollHandle,
@@ -173,12 +573,23 @@ struct AppView {
     /// Last node handled by each metadata slot (pending, cached, or none).
     metadata_targets: [Option<NodeId>; 2],
     map_cache: Option<Rc<MapCache>>,
+    crumb_cache: RefCell<Option<Rc<ToolbarCrumbs>>>,
+    issue_label_cache: RefCell<Option<(usize, SharedString)>>,
+    filter_summary_cache: RefCell<Option<FilterSummaryCache>>,
+    filter_bar_cache: RefCell<Option<FilterBarCache>>,
+    status_cache: RefCell<Option<Rc<StatusTexts>>>,
+    status_line_cache: RefCell<StatusLineCache>,
+    selection_cache: RefCell<Option<SelectionText>>,
+    details_text_cache: RefCell<Option<Rc<DetailsText>>>,
+    row_aria_cache: RefCell<Option<RowAriaCache>>,
+    levels_cache: RefCell<(u8, SharedString)>,
+    issues_title_cache: RefCell<Option<(usize, bool, SharedString)>>,
 }
 
 /// Selection-independent map data built once per layout key and level count.
 struct MapBase {
-    key: LayoutKey,
-    levels: u8,
+    /// `AppModel::map_version` of the map this was derived from.
+    version: u64,
     paints: Vec<TilePaint>,
     /// Label candidates ordered without selection priority.
     labels: Vec<LabelCandidate>,
@@ -209,6 +620,9 @@ impl MapCache {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TilePaint {
+    category: u32,
+    /// Extension key, zero for folders and files without one.
+    extension: u64,
     id: TileId,
     rect: Rect,
     fill: Hsla,
@@ -253,7 +667,7 @@ struct FieldSpec {
     id: &'static str,
     label: &'static str,
     placeholder: &'static str,
-    value: String,
+    value: SharedString,
     focus: Focus,
     focused: bool,
     /// Fixed width for filter fields; `None` lets the source field flex.
@@ -305,38 +719,98 @@ enum ListEmptyKind {
     EmptyFolder,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TileKind {
-    Folder,
-    Archive,
-    Video,
-    Image,
-    Audio,
-    Document,
-    Code,
-    Application,
-    Other,
-}
+use crate::analysis::kinds::{FILE_KINDS, TileKind};
 
 impl AppView {
-    fn new(path: PathBuf, workers: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        path: PathBuf,
+        workers: usize,
+        (settings, store): (Settings, Option<PathBuf>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        crate::windows::hurry_this_thread();
         let mut model = AppModel::with_source(path.display().to_string(), workers);
-        model.set_view_mode(ViewMode::Map);
-        if model.details_open() {
+        model.build_in_background();
+        model.set_view_mode(settings.view);
+        model.set_map_levels(settings.levels);
+        model.set_by_allocation(settings.by_allocation);
+        model.set_row_order(settings.order);
+        if model.details_open() != settings.details_open {
             model.toggle_details();
         }
+        set_palette(&settings.colors);
+        let profile = (!path.as_os_str().is_empty())
+            .then(|| std::env::var("DISK_GUI_PROFILE").ok())
+            .flatten()
+            .filter(|v| matches!(v.as_str(), "mft" | "win32"));
+        let mut finished = false;
         let focus_handle = cx.focus_handle();
         let mut last_ram = std::time::Instant::now();
+        let mut last_save = std::time::Instant::now();
         cx.spawn(async move |entity, cx| {
+            if let Some(mode) = &profile {
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                if !matches!(
+                    entity.update(cx, |view, cx| {
+                        let started = if mode == "mft" {
+                            view.model.start_mft()
+                        } else {
+                            view.model.start_scan()
+                        };
+                        if !started {
+                            eprintln!("GUI scan unavailable");
+                            cx.quit();
+                        }
+                        cx.notify();
+                        started
+                    }),
+                    Ok(true)
+                ) {
+                    return;
+                }
+            }
             loop {
-                let scanning = match entity.update(cx, |view, _cx| view.model.is_scanning()) {
-                    Ok(scanning) => scanning,
+                let interval = match entity.update(cx, |view, _cx| {
+                    if !view.model.is_scanning() {
+                        if view.working() || view.model.building() {
+                            POLL_ACTIVE
+                        } else {
+                            POLL_IDLE
+                        }
+                    } else if view.first_paint.get().is_none() {
+                        Duration::from_millis(16)
+                    } else {
+                        POLL_ACTIVE
+                    }
+                }) {
+                    Ok(interval) => interval,
                     Err(_) => break,
                 };
-                let interval = if scanning { POLL_ACTIVE } else { POLL_IDLE };
                 cx.background_executor().timer(interval).await;
                 let updated = entity.update(cx, |view, cx| {
                     let changed = view.model.poll();
+                    if view.expire_notice() {
+                        cx.notify();
+                    }
+                    if last_save.elapsed() >= SAVE_INTERVAL {
+                        last_save = std::time::Instant::now();
+                        view.save_settings(cx);
+                    }
+                    if !view.model.is_scanning() {
+                        view.record_scan();
+                    }
+                    if profile.is_some() && !view.model.is_scanning() {
+                        if finished
+                            && let Some(metrics) = view.model.gui_metrics(view.first_paint.get())
+                        {
+                            println!("{metrics}");
+                            cx.quit();
+                        }
+                        finished = true;
+                    }
                     let sample = view.model.ram.is_some() && last_ram.elapsed() >= POLL_IDLE;
                     if sample {
                         last_ram = std::time::Instant::now();
@@ -353,7 +827,7 @@ impl AppView {
                             ..Default::default()
                         });
                     }
-                    if sample || changed || view.model.is_scanning() {
+                    if sample || changed || view.model.is_scanning() || view.working() {
                         cx.notify();
                     }
                 });
@@ -364,9 +838,34 @@ impl AppView {
         })
         .detach();
         let view = Self {
+            saved: settings.clone(),
+            settings,
+            store,
+            elevated: crate::mft::is_elevated(),
+            branches: Default::default(),
+            tree_scroll: UniformListScrollHandle::default(),
+            tree_folder: None,
+            tree_generation: None,
+            drag: None,
+            menu: None,
+            targets: Vec::new(),
+            dialog: None,
+            export: None,
+            notice: None,
+            notice_since: None,
+            structure: 0,
+            recorded: None,
+            spotlight: None,
+            report: None,
+            baseline: None,
+            alternate_baseline: None,
+            deep_changes: false,
+            awaiting_view: false,
+            first_paint: Rc::new(Cell::new(None)),
+            paint_generation: None,
             model,
             focus_handle,
-            drives: local_drives(),
+            drives: local_drives().into_iter().map(DriveButton::new).collect(),
             list_scroll: UniformListScrollHandle::default(),
             list_folder: None,
             issues_scroll: UniformListScrollHandle::default(),
@@ -380,9 +879,178 @@ impl AppView {
             requests: [None, None],
             metadata_targets: [None, None],
             map_cache: None,
+            crumb_cache: RefCell::new(None),
+            issue_label_cache: RefCell::new(None),
+            filter_summary_cache: RefCell::new(None),
+            filter_bar_cache: RefCell::new(None),
+            status_cache: RefCell::new(None),
+            status_line_cache: RefCell::new(StatusLineCache::default()),
+            selection_cache: RefCell::new(None),
+            details_text_cache: RefCell::new(None),
+            row_aria_cache: RefCell::new(None),
+            levels_cache: RefCell::new((0, SharedString::default())),
+            issues_title_cache: RefCell::new(None),
         };
+        let roots: Vec<_> = view.drives.iter().map(|d| d.name.clone()).collect();
+        for (index, root) in roots.into_iter().enumerate() {
+            let job = cx
+                .background_executor()
+                .spawn(async move { drive_usage(&root) });
+            cx.spawn(async move |entity, cx| {
+                let usage = job.await;
+                let _ = entity.update(cx, |v, cx| {
+                    v.drives[index].usage = usage;
+                    if v.model.scan_generation().is_none() {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         window.focus(&view.focus_handle, cx);
+        let entity = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = entity.update(cx, |view, _| view.save_on_close(window));
+            true
+        });
         view
+    }
+
+    /// Shows a large list or map as soon as it is ready. The regular polling
+    /// would leave the previous one on screen for too long.
+    fn await_view(&mut self, cx: &mut Context<Self>) {
+        if self.awaiting_view || !self.model.building() {
+            return;
+        }
+        self.awaiting_view = true;
+        cx.spawn(async move |entity, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(4))
+                    .await;
+                let waiting = entity.update(cx, |view, cx| {
+                    if view.model.poll() {
+                        cx.notify();
+                    }
+                    view.awaiting_view = view.model.building();
+                    view.awaiting_view
+                });
+                if !matches!(waiting, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Whether background work needs its progress redrawn.
+    fn working(&self) -> bool {
+        self.export.is_some()
+            || self.model.refreshing().is_some()
+            || self.report.as_ref().is_some_and(reports::Panel::searching)
+    }
+
+    /// Hides a confirmation after a few seconds. Errors stay until closed.
+    fn expire_notice(&mut self) -> bool {
+        if self.notice.is_none() {
+            self.notice_since = None;
+            return false;
+        }
+        let since = *self
+            .notice_since
+            .get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < NOTICE_TIME {
+            return false;
+        }
+        self.notice = None;
+        true
+    }
+
+    /// Copies choices owned by the model into the settings.
+    fn current_settings(&self) -> Settings {
+        Settings {
+            details_open: self.model.details_open(),
+            view: self.model.view_mode(),
+            levels: self.model.map_levels(),
+            by_allocation: self.model.by_allocation(),
+            order: self.model.row_order(),
+            ..self.settings.clone()
+        }
+    }
+
+    /// Writes changed settings in the background, at most every few seconds.
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let current = self.current_settings();
+        if current == self.saved || self.drag.is_some() {
+            return;
+        }
+        self.saved = current.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = current.save(&store) {
+                    eprintln!("settings: {error}");
+                }
+            })
+            .detach();
+    }
+
+    fn save_on_close(&mut self, window: &Window) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let mut current = self.current_settings();
+        let (maximized, bounds) = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) => (false, bounds),
+            WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (true, bounds),
+        };
+        current.maximized = maximized;
+        current.window = Some([
+            bounds.origin.x.into(),
+            bounds.origin.y.into(),
+            bounds.size.width.into(),
+            bounds.size.height.into(),
+        ]);
+        if let Err(error) = current.save(store) {
+            eprintln!("settings: {error}");
+        }
+    }
+
+    /// Adds a finished scan to the history once.
+    fn record_scan(&mut self) {
+        let generation = self.model.scan_generation();
+        if generation.is_none() || self.recorded == generation {
+            return;
+        }
+        self.recorded = generation;
+        if let Some(record) = self.model.finished_record() {
+            self.settings.record(record);
+        }
+    }
+
+    /// Drops cached views of entries that were removed or replaced.
+    fn follow_structure(&mut self) {
+        if self.structure == self.model.structure() {
+            return;
+        }
+        self.structure = self.model.structure();
+        self.metadata.generation = None;
+        self.tree_folder = None;
+        self.prune_report();
+    }
+
+    /// Selects an entry found in a report and shows it in the list.
+    fn show_entry(&mut self, id: NodeId) {
+        if !self.model.go_to(id) {
+            return;
+        }
+        if !self.model.view_mode().shows_list() {
+            self.model.set_view_mode(ViewMode::Split);
+        }
+        self.list_folder = self.model.folder();
+        self.scroll_list_to_selected();
     }
 
     fn scroll_list_to_selected(&self) {
@@ -392,11 +1060,158 @@ impl AppView {
         }
     }
 
+    /// Shortcuts that work in every view. Returns whether one was handled.
+    fn global_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.as_str();
+        let m = &keystroke.modifiers;
+        if self.menu.is_some() || self.dialog.is_some() {
+            // Only Escape reaches an open menu or dialog, so typing cannot
+            // confirm anything by accident.
+            if key == "escape" {
+                self.close_overlay();
+                cx.notify();
+            }
+            return true;
+        }
+        let control = m.control && !m.alt;
+        let command = match key {
+            "1" if control => Command::View(ViewMode::List),
+            "2" if control => Command::View(ViewMode::Split),
+            "3" if control => Command::View(ViewMode::Map),
+            "b" if control => Command::Toggle(Toggle::Tree),
+            "p" if control => Command::Toggle(Toggle::Details),
+            "e" if control && self.report.is_none() => Command::Show,
+            "f5" if control => Command::Rescan,
+            "f5" => {
+                if let Some(folder) = self.model.folder() {
+                    self.model.refresh_branch(folder);
+                    cx.notify();
+                }
+                return true;
+            }
+            "f1" => Command::Shortcuts,
+            "enter" if m.alt && self.report.is_none() => Command::Properties,
+            _ => return false,
+        };
+        self.run(command, cx);
+        true
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
         let modifiers = &keystroke.modifiers;
-        if self.model.view_mode() == ViewMode::Map && modifiers.control && !modifiers.alt {
+        if self.global_key(event, cx) {
+            return;
+        }
+        if modifiers.control && !modifiers.alt && key == "j" {
+            self.find_identical(1 << 20, cx);
+            return;
+        }
+        if modifiers.control && !modifiers.alt && key == "g" {
+            self.toggle_delta(cx);
+            return;
+        }
+        if modifiers.control && !modifiers.alt && key == "i" {
+            self.toggle_report(cx);
+            return;
+        }
+        if self.report.is_some() {
+            if modifiers.control && key == "f" {
+                self.report = None;
+                self.model.set_focus(Focus::FilterName);
+                cx.notify();
+                return;
+            }
+            match key {
+                "escape" => {
+                    self.report = None;
+                    cx.notify();
+                }
+                "a" if modifiers.control => self.pick_report_files(true, cx),
+                "c" if modifiers.control => self.copy_report(cx),
+                "delete" => self.recycle_from_report(cx),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                    self.report_page((key.as_bytes()[0] - b'1') as usize, cx)
+                }
+                _ => {}
+            }
+            return;
+        }
+        if modifiers.control && !modifiers.alt && key == "d" {
+            self.toggle_pin(cx);
+            return;
+        }
+        if modifiers.alt
+            && !modifiers.control
+            && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+        {
+            self.open_favorite((key.as_bytes()[0] - b'1') as usize, cx);
+            return;
+        }
+        if modifiers.control && !modifiers.alt && key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let value = text.lines().next().unwrap_or("").trim();
+                use crate::app::FilterField;
+                match self.model.focus() {
+                    Focus::FilterName => self.model.set_filter_field(FilterField::Name, value),
+                    Focus::FilterExtension => {
+                        self.model.set_filter_field(FilterField::Extension, value)
+                    }
+                    Focus::FilterMinimum => {
+                        self.model.set_filter_field(FilterField::Minimum, value)
+                    }
+                    Focus::Source => self.model.set_source_input(value.trim_matches('"')),
+                    _ => return,
+                }
+                cx.notify();
+            }
+            return;
+        }
+        if modifiers.control && !modifiers.alt && key == "f" {
+            self.model.set_focus(Focus::FilterName);
+            cx.notify();
+            return;
+        }
+        if modifiers.control && key == "enter" && self.filters_visible() {
+            self.search_files(cx);
+            return;
+        }
+        if self.model.focus() == Focus::Results {
+            let moved = match key {
+                "c" if modifiers.control => {
+                    self.run(Command::CopyPath, cx);
+                    return;
+                }
+                "a" if modifiers.control => self.model.mark_all(),
+                "delete" => {
+                    self.run(Command::Recycle, cx);
+                    return;
+                }
+                "backspace" => {
+                    self.model.go_up();
+                    cx.notify();
+                    return;
+                }
+                "escape" => self.model.clear_marks() || self.spotlight.take().is_some(),
+                "home" => self.model.move_selection(isize::MIN, modifiers.shift),
+                "end" => self.model.move_selection(isize::MAX, modifiers.shift),
+                "pageup" => self.model.move_selection(-PAGE_ROWS, modifiers.shift),
+                "pagedown" => self.model.move_selection(PAGE_ROWS, modifiers.shift),
+                "up" if !modifiers.alt => self.model.move_selection(-1, modifiers.shift),
+                "down" if !modifiers.alt => self.model.move_selection(1, modifiers.shift),
+                _ => false,
+            };
+            if moved {
+                if key != "a" && key != "escape" {
+                    self.scroll_list_to_selected();
+                }
+                cx.notify();
+                return;
+            }
+        }
+        if self.model.view_mode().shows_map() && modifiers.control && !modifiers.alt {
             let levels = self.model.map_levels();
             let next = match key {
                 "+" | "=" | "add" => Some(levels + 1),
@@ -410,7 +1225,6 @@ impl AppView {
             }
         }
         let mut changed = false;
-        let mut selection_changed = false;
         match key {
             "tab" => {
                 let before = self.model.focus();
@@ -439,18 +1253,6 @@ impl AppView {
             "right" if modifiers.alt => {
                 changed = self.model.alt_right();
             }
-            "up" => {
-                if self.model.focus() == Focus::Results {
-                    changed = self.model.select_prev();
-                    selection_changed = changed;
-                }
-            }
-            "down" => {
-                if self.model.focus() == Focus::Results {
-                    changed = self.model.select_next();
-                    selection_changed = changed;
-                }
-            }
             _ => {
                 if let Some(text) = &keystroke.key_char
                     && (event.prefer_character_input || (!modifiers.control && !modifiers.alt))
@@ -462,9 +1264,6 @@ impl AppView {
                     }
                 }
             }
-        }
-        if selection_changed {
-            self.scroll_list_to_selected();
         }
         if changed {
             cx.notify();
@@ -483,9 +1282,211 @@ impl AppView {
             || self.model.filter_error().is_some()
     }
 
+    fn toolbar_crumbs(&self, breadcrumb: &Rc<Vec<Crumb>>) -> Rc<ToolbarCrumbs> {
+        {
+            let cache = self.crumb_cache.borrow();
+            if let Some(cached) = cache.as_ref()
+                && cached.matches(breadcrumb)
+            {
+                return Rc::clone(cached);
+            }
+        }
+        let built = Rc::new(ToolbarCrumbs::build(&self.model, Rc::clone(breadcrumb)));
+        *self.crumb_cache.borrow_mut() = Some(Rc::clone(&built));
+        built
+    }
+
+    fn issue_button_label(&self, count: usize) -> SharedString {
+        {
+            let cache = self.issue_label_cache.borrow();
+            if let Some((cached, text)) = cache.as_ref()
+                && *cached == count
+            {
+                return text.clone();
+            }
+        }
+        let text = SharedString::from(format!("Pominięcia ({count})"));
+        *self.issue_label_cache.borrow_mut() = Some((count, text.clone()));
+        text
+    }
+
+    fn issue_title(&self, count: usize, focused: bool) -> SharedString {
+        {
+            let cache = self.issues_title_cache.borrow();
+            if let Some((cached_count, cached_focused, text)) = cache.as_ref()
+                && *cached_count == count
+                && *cached_focused == focused
+            {
+                return text.clone();
+            }
+        }
+        let text = SharedString::from(format!(
+            "{}Pominięcia ({count})",
+            if focused { "▸ " } else { "" }
+        ));
+        *self.issues_title_cache.borrow_mut() = Some((count, focused, text.clone()));
+        text
+    }
+
+    fn filter_summary_text(&self, view: &Arc<FilterView>, active: bool) -> SharedString {
+        {
+            let cache = self.filter_summary_cache.borrow();
+            if let Some(cached) = cache.as_ref()
+                && cached.active == active
+                && Arc::ptr_eq(&cached.view, view)
+            {
+                return cached.text.clone();
+            }
+        }
+        let text = SharedString::from(self.model.filter_summary());
+        *self.filter_summary_cache.borrow_mut() = Some(FilterSummaryCache {
+            view: Arc::clone(view),
+            active,
+            text: text.clone(),
+        });
+        text
+    }
+
+    fn filter_bar_line(
+        &self,
+        summary: &SharedString,
+        error: Option<&str>,
+        active: bool,
+        matched_empty: bool,
+        unresolved_empty: bool,
+    ) -> (SharedString, bool) {
+        {
+            let cache = self.filter_bar_cache.borrow();
+            if let Some(cached) = cache.as_ref()
+                && cached.summary == *summary
+                && cached.error.as_deref() == error
+                && cached.active == active
+                && cached.matched_empty == matched_empty
+                && cached.unresolved_empty == unresolved_empty
+            {
+                return (cached.text.clone(), cached.is_error);
+            }
+        }
+        let (text, is_error) = filter_bar_text(
+            summary.as_ref(),
+            error,
+            active,
+            matched_empty,
+            unresolved_empty,
+        );
+        let text = SharedString::from(text);
+        *self.filter_bar_cache.borrow_mut() = Some(FilterBarCache {
+            summary: summary.clone(),
+            error: error.map(str::to_string),
+            active,
+            matched_empty,
+            unresolved_empty,
+            text: text.clone(),
+            is_error,
+        });
+        (text, is_error)
+    }
+
+    fn status_texts(&self) -> Rc<StatusTexts> {
+        let view = self.model.status_view();
+        {
+            let cache = self.status_cache.borrow();
+            if let Some(cached) = cache.as_ref()
+                && Rc::ptr_eq(&cached.view, &view)
+            {
+                return Rc::clone(cached);
+            }
+        }
+        let built = Rc::new(StatusTexts::build(view));
+        *self.status_cache.borrow_mut() = Some(Rc::clone(&built));
+        built
+    }
+
+    fn status_line_texts(
+        &self,
+        texts: &StatusTexts,
+        elapsed: Option<String>,
+    ) -> (Option<SharedString>, SharedString) {
+        let mut cache = self.status_line_cache.borrow_mut();
+        if cache.elapsed != elapsed {
+            cache.label = match &elapsed {
+                Some(text) => SharedString::from(elapsed_label(text)),
+                None => SharedString::default(),
+            };
+            cache.elapsed = elapsed;
+            cache.aria_valid = false;
+        }
+        let same_status = cache
+            .aria_status
+            .as_ref()
+            .is_some_and(|status| Rc::ptr_eq(status, &texts.view));
+        if !cache.aria_valid || !same_status {
+            cache.aria = match &cache.elapsed {
+                Some(text) => {
+                    SharedString::from(format!("{}, czas {text}", texts.view.phase_label))
+                }
+                None => texts.phase_label.clone(),
+            };
+            cache.aria_status = Some(Rc::clone(&texts.view));
+            cache.aria_valid = true;
+        }
+        let label = cache.elapsed.as_ref().map(|_| cache.label.clone());
+        (label, cache.aria.clone())
+    }
+
+    fn selection_texts(&self, details: &Details) -> (SharedString, SharedString) {
+        let key = SelectionKey {
+            generation: self.model.scan_generation(),
+            folder: self.model.folder(),
+            subject: details.subject,
+            size: details.size,
+            share: details.share,
+        };
+        {
+            let cache = self.selection_cache.borrow();
+            if let Some(cached) = cache.as_ref()
+                && cached.key == key
+            {
+                return (cached.path.clone(), cached.info.clone());
+            }
+        }
+        let built = SelectionText::build(details, key);
+        let result = (built.path.clone(), built.info.clone());
+        *self.selection_cache.borrow_mut() = Some(built);
+        result
+    }
+
+    fn details_text(&self, details: &Details) -> Rc<DetailsText> {
+        let generation = self.model.scan_generation();
+        let folder = self.model.folder();
+        {
+            let cache = self.details_text_cache.borrow();
+            if let Some(cached) = cache.as_ref()
+                && cached.matches(generation, folder, details)
+            {
+                return Rc::clone(cached);
+            }
+        }
+        let built = Rc::new(DetailsText::build(&self.model, generation, folder, details));
+        *self.details_text_cache.borrow_mut() = Some(Rc::clone(&built));
+        built
+    }
+
+    fn levels_label(&self, levels: u8) -> SharedString {
+        {
+            let cache = self.levels_cache.borrow();
+            if cache.0 == levels {
+                return cache.1.clone();
+            }
+        }
+        let text = SharedString::from(levels_text(levels));
+        *self.levels_cache.borrow_mut() = (levels, text.clone());
+        text
+    }
+
     fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let status = self.model.status_view();
-        let source_value = self.model.source_input().to_string();
+        let source_value = SharedString::new(self.model.source_input());
         let source_focused = self.model.focus() == Focus::Source;
         let scanning = self.model.is_scanning();
         let has_generation = self.model.scan_generation().is_some();
@@ -524,17 +1525,17 @@ impl AppView {
             );
 
         for (index, drive) in self.drives.iter().enumerate() {
-            let active = source_value == *drive;
-            let aria = format!("Ustaw źródło na {drive}");
-            let label = drive.clone();
-            let target = drive.clone();
+            let active = source_value.as_ref() == drive.name;
+            let label = drive.label.clone();
+            let aria = drive.aria.clone();
+            let target = drive.label.clone();
             bar = bar.child(action_button(
                 cx,
                 ("drive", index),
                 label,
                 aria,
                 ButtonState::new(ButtonKind::Drive).active(active),
-                move |model| model.set_source_input(&target),
+                move |model| model.set_source_input(target.as_ref()),
             ));
         }
 
@@ -566,6 +1567,20 @@ impl AppView {
                     }
                 },
             ));
+        if !scanning
+            && crate::scan::volume_root(std::path::Path::new(source_value.trim())).is_some()
+        {
+            bar = bar.child(action_button(
+                cx,
+                "btn-mft",
+                "Skan MFT",
+                "Skanuj tablicę MFT całego dysku NTFS jako administrator",
+                ButtonState::new(ButtonKind::Outline),
+                |model| {
+                    model.start_mft();
+                },
+            ));
+        }
         if status.can_cancel {
             bar = bar.child(action_button(
                 cx,
@@ -579,8 +1594,16 @@ impl AppView {
         bar.into_any_element()
     }
 
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.model.folder().and_then(|id| self.model.path_of(id)) {
+            self.settings.toggle_favorite(&path.display().to_string());
+            cx.notify();
+        }
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let crumbs = self.model.breadcrumb();
+        let toolbar_crumbs = self.toolbar_crumbs(&crumbs);
         let can_back = self.model.can_go_back();
         let can_forward = self.model.can_go_forward();
         let can_up = crumbs.len() > 1;
@@ -604,18 +1627,33 @@ impl AppView {
                 cx,
                 "btn-view-list",
                 "Lista",
-                "Widok listy",
-                view_mode == ViewMode::List,
+                "Widok listy (Ctrl+1)",
+                self.report.is_none() && view_mode == ViewMode::List,
                 |model| model.set_view_mode(ViewMode::List),
+            ))
+            .child(segment_button(
+                cx,
+                "btn-view-split",
+                "Obie",
+                "Lista i mapa razem (Ctrl+2)",
+                self.report.is_none() && view_mode == ViewMode::Split,
+                |model| model.set_view_mode(ViewMode::Split),
             ))
             .child(segment_button(
                 cx,
                 "btn-view-map",
                 "Mapa",
-                "Widok mapy",
-                view_mode == ViewMode::Map,
+                "Widok mapy (Ctrl+3)",
+                self.report.is_none() && view_mode == ViewMode::Map,
                 |model| model.set_view_mode(ViewMode::Map),
-            ));
+            ))
+            .when(
+                !self.model.is_scanning() && self.model.folder().is_some(),
+                |bar| {
+                    bar.child(self.report_toggle(cx))
+                        .child(self.delta_toggle(cx))
+                },
+            );
 
         let mut crumbs_bar = div()
             .flex()
@@ -625,8 +1663,7 @@ impl AppView {
             .min_w_0()
             .overflow_hidden();
         if crumbs.is_empty() {
-            let path_text = self.model.path_text();
-            if !path_text.is_empty() {
+            if let Some(path_text) = &toolbar_crumbs.path_text {
                 crumbs_bar = crumbs_bar.child(
                     div()
                         .min_w_0()
@@ -634,12 +1671,12 @@ impl AppView {
                         .font_family(MONO)
                         .text_size(px(12.))
                         .text_color(color(INK_MUTED))
-                        .child(path_text),
+                        .child(path_text.clone()),
                 );
             }
         } else {
-            let last = crumbs.len() - 1;
-            for (index, crumb) in crumbs.iter().enumerate() {
+            let last = toolbar_crumbs.crumbs.len() - 1;
+            for (index, crumb) in toolbar_crumbs.crumbs.iter().enumerate() {
                 if index > 0 {
                     crumbs_bar = crumbs_bar.child(
                         div()
@@ -665,13 +1702,11 @@ impl AppView {
                     );
                 } else {
                     let id = crumb.id;
-                    let label = crumb.label.clone();
-                    let aria = format!("Przejdź do folderu {label}");
                     crumbs_bar = crumbs_bar.child(
                         div()
                             .id(("crumb", index))
                             .role(Role::Button)
-                            .aria_label(aria)
+                            .aria_label(crumb.aria.clone())
                             .flex()
                             .flex_none()
                             .items_center()
@@ -682,7 +1717,7 @@ impl AppView {
                             .text_color(color(INK_MUTED))
                             .cursor_pointer()
                             .hover(|style| style.text_color(color(LINK)).bg(color(HOVER)))
-                            .child(label)
+                            .child(crumb.label.clone())
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.model.open_folder(id);
                                 cx.notify();
@@ -703,6 +1738,17 @@ impl AppView {
             .bg(color(PANEL))
             .border_b_1()
             .border_color(color(LINE))
+            .child(
+                action_button(
+                    cx,
+                    "btn-tree",
+                    "Drzewo",
+                    "Panel drzewa folderów (Ctrl+B)",
+                    ButtonState::new(ButtonKind::Ghost).active(self.settings.tree_open),
+                    |_| {},
+                )
+                .on_click(cx.listener(|v, _, _, cx| v.run(Command::Toggle(Toggle::Tree), cx))),
+            )
             .child(action_button(
                 cx,
                 "btn-back",
@@ -755,6 +1801,23 @@ impl AppView {
                     .border_1()
                     .border_color(color(LINE_STRONG)),
             )
+            .when(!crumbs.is_empty() && !self.model.is_scanning(), |bar| {
+                let active = self.settings.is_favorite(&self.model.path_text());
+                bar.child(
+                    div()
+                        .id("toggle-pin")
+                        .role(Role::Button)
+                        .aria_label("Ulubiony folder (Ctrl+D)")
+                        .tooltip(panels::tip("Ulubiony folder (Ctrl+D)"))
+                        .cursor_pointer()
+                        .px(px(5.))
+                        .text_size(px(18.))
+                        .text_color(color(if active { WARNING } else { INK_DIM }))
+                        .hover(|s| s.bg(color(HOVER)))
+                        .child(if active { "★" } else { "☆" })
+                        .on_click(cx.listener(|v, _, _, cx| v.toggle_pin(cx))),
+                )
+            })
             .when(!source_visible, |bar| {
                 if self.model.is_scanning() {
                     bar.child(action_button(
@@ -770,10 +1833,16 @@ impl AppView {
                         cx,
                         "refresh-current",
                         "Odśwież",
-                        "Skanuj ponownie",
-                        ButtonState::new(ButtonKind::Ghost),
-                        |model| {
-                            model.rescan();
+                        "Odśwież bieżący folder (F5). Ctrl+F5 skanuje wszystko",
+                        ButtonState::new(ButtonKind::Ghost)
+                            .enabled(self.model.refreshing().is_none()),
+                        |model| match model.folder() {
+                            Some(folder) => {
+                                model.refresh_branch(folder);
+                            }
+                            None => {
+                                model.rescan();
+                            }
                         },
                     ))
                 }
@@ -797,32 +1866,10 @@ impl AppView {
                     )
                 },
             ))
-            .child(action_button(
-                cx,
-                "ram-log",
-                self.model.ram_label.clone(),
-                if self.model.ram.is_some() {
-                    "Zatrzymaj zapis użycia RAM"
-                } else {
-                    "Zapisuj użycie RAM do CSV"
-                },
-                ButtonState::new(ButtonKind::Ghost).active(self.model.ram.is_some()),
-                AppModel::toggle_ram,
-            ))
-            .when(self.model.ram_path.is_some(), |bar| {
-                bar.child(action_button(
-                    cx,
-                    "ram-file",
-                    "CSV",
-                    "Pokaż dziennik RAM w Eksploratorze",
-                    ButtonState::new(ButtonKind::Ghost),
-                    AppModel::show_ram_file,
-                ))
-            })
             .child(separator())
             .child(segments);
         if issue_count > 0 {
-            let label = format!("Pominięcia ({issue_count})");
+            let label = self.issue_button_label(issue_count);
             bar = bar.child(
                 action_button(
                     cx,
@@ -839,7 +1886,14 @@ impl AppView {
                 .text_color(color(WARNING)),
             );
         }
-        bar.into_any_element()
+        bar.child(
+            menu_button("btn-menu", "⋯", "Eksport, ustawienia i narzędzia")
+                .text_size(px(16.))
+                .on_click(cx.listener(|v, event: &ClickEvent, _, cx| {
+                    v.open_main_menu(event.position(), cx);
+                })),
+        )
+        .into_any_element()
     }
 
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -847,14 +1901,16 @@ impl AppView {
         let focus = self.model.focus();
         let filter_active = !self.model.filter().is_empty();
         let view = self.model.filter_view();
-        let error = self.model.filter_error().map(str::to_string);
-        let summary = self.model.filter_summary();
-        let (status_text, is_error) = filter_bar_text(
+        let error = self.model.filter_error();
+        let summary = self.filter_summary_text(&view, filter_active);
+        let matched_empty = view.matched.is_empty();
+        let unresolved_empty = view.unresolved.is_empty();
+        let (status_text, is_error) = self.filter_bar_line(
             &summary,
-            error.as_deref(),
+            error,
             filter_active,
-            view.matched.is_empty(),
-            view.unresolved.is_empty(),
+            matched_empty,
+            unresolved_empty,
         );
         div()
             .flex()
@@ -873,8 +1929,8 @@ impl AppView {
                 FieldSpec {
                     id: "filter-name",
                     label: "Nazwa",
-                    placeholder: "np. kopia",
-                    value: draft.name.clone(),
+                    placeholder: "kopia lub *.tmp",
+                    value: SharedString::new(&draft.name),
                     focus: Focus::FilterName,
                     focused: focus == Focus::FilterName,
                     width: Some(170.0),
@@ -885,8 +1941,8 @@ impl AppView {
                 FieldSpec {
                     id: "filter-extension",
                     label: "Rozszerzenie",
-                    placeholder: "np. zip",
-                    value: draft.extension.clone(),
+                    placeholder: "zip, rar lub !tmp",
+                    value: SharedString::new(&draft.extension),
                     focus: Focus::FilterExtension,
                     focused: focus == Focus::FilterExtension,
                     width: Some(130.0),
@@ -896,14 +1952,37 @@ impl AppView {
                 cx,
                 FieldSpec {
                     id: "filter-minimum",
-                    label: "Rozmiar od",
-                    placeholder: "np. 500 MiB",
-                    value: draft.min_bytes.clone(),
+                    label: "Rozmiar",
+                    placeholder: "1 MiB..1 GiB",
+                    value: SharedString::new(&draft.min_bytes),
                     focus: Focus::FilterMinimum,
                     focused: focus == Focus::FilterMinimum,
-                    width: Some(120.0),
+                    width: Some(145.0),
                 },
             ))
+            .when(
+                filter_active
+                    && error.is_none()
+                    && !self.model.is_scanning()
+                    && self.model.folder().is_some()
+                    && self.report.is_none(),
+                |bar| {
+                    bar.child(
+                        div()
+                            .id("search-subtree")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .bg(color(ROW_ACTIVE))
+                            .text_color(color(LINK))
+                            .hover(|s| s.bg(color(HOVER)))
+                            .child("W podfolderach  Ctrl+Enter")
+                            .on_click(cx.listener(|v, _, _, cx| v.search_files(cx))),
+                    )
+                },
+            )
             .child(action_button(
                 cx,
                 "btn-filter-clear",
@@ -912,6 +1991,13 @@ impl AppView {
                 ButtonState::new(ButtonKind::GhostSmall),
                 |model| model.clear_filter(),
             ))
+            .child(
+                menu_button("btn-filter-menu", "Zapisane ▾", "Zapisane filtry").on_click(
+                    cx.listener(|v, event: &ClickEvent, _, cx| {
+                        v.open_filter_menu(event.position(), cx);
+                    }),
+                ),
+            )
             .child(
                 div().flex().flex_1().min_w_0().justify_end().child(
                     div()
@@ -931,31 +2017,58 @@ impl AppView {
 
     fn render_main(
         &mut self,
+        frame: panels::Frame,
         window: &Window,
         cx: &mut Context<Self>,
         details: Option<&Details>,
         can_explore: bool,
     ) -> AnyElement {
-        let content = match self.model.view_mode() {
-            ViewMode::List => self.render_list(cx),
-            ViewMode::Map => self.render_map(window, cx),
-        };
         let mut row = div()
             .flex()
             .flex_row()
-            .items_stretch()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .p(px(MAP_INSET))
-            .child(content);
-        if self.model.details_open() {
-            row = row.child(self.render_details(cx, details, can_explore));
+            .flex_none()
+            .w_full()
+            .h(px(frame.height))
+            .overflow_hidden();
+        if frame.tree > 0. {
+            row = row
+                .child(self.render_tree(frame.tree, cx))
+                .child(self.divider(Divider::Tree, cx));
+        }
+        if self.report.is_some() {
+            return row.child(self.render_report(cx)).into_any_element();
+        }
+        if self.model.scan_generation().is_none() {
+            return row.child(self.start_page(cx)).into_any_element();
+        }
+        let mut center = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(frame.center))
+            .h_full()
+            .overflow_hidden();
+        let view = self.model.view_mode();
+        if frame.list > 0. {
+            center = center.child(self.render_list(frame.center, frame.list, cx));
+        }
+        if frame.list > 0. && view.shows_map() {
+            center = center.child(self.divider(Divider::List, cx));
+        }
+        if view.shows_map() {
+            center = center.child(self.render_map(frame.map, window, cx));
+        }
+        row = row.child(center);
+        if frame.details > 0. {
+            row = row
+                .child(self.divider(Divider::Details, cx))
+                .child(self.render_details(frame.details, cx, details, can_explore));
         }
         row.into_any_element()
     }
 
-    fn render_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_list(&mut self, width: f32, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let columns = visible_columns(width, self.settings.columns);
         let count = self.model.row_count();
         let results_focused = self.model.focus() == Focus::Results;
         let folder = self.model.folder();
@@ -964,18 +2077,87 @@ impl AppView {
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
 
-        let header_left = if results_focused {
-            "Pozycje — fokus".to_string()
-        } else {
-            "Pozycje".to_string()
-        };
+        use crate::app::SortColumn;
+        let order = self.model.row_order();
+        let mut header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(LIST_HEADER_HEIGHT))
+            .px(px(8.))
+            .gap(px(COLUMN_GAP))
+            .border_b_1()
+            .border_color(color(if results_focused { LINE_STRONG } else { LINE }))
+            .bg(color(PANEL))
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color(INK_DIM))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|v, event: &MouseDownEvent, _, cx| {
+                    v.open_column_menu(event.position, cx);
+                }),
+            );
+        if columns.kind {
+            header = header.child(div().flex_none().w(px(KIND_WIDTH)).child("Typ"));
+        }
+        for (i, (shown, label, column, width)) in [
+            (true, "Nazwa", SortColumn::Name, 0.),
+            (true, "Rozmiar", SortColumn::Size, SIZE_WIDTH),
+            (
+                columns.allocated,
+                "Na dysku",
+                SortColumn::Allocated,
+                SIZE_WIDTH,
+            ),
+            (columns.share, "Udział", SortColumn::Size, SHARE_WIDTH),
+            (columns.files, "Pliki", SortColumn::Files, FILES_WIDTH),
+            (
+                columns.modified,
+                "Zmodyfikowano",
+                SortColumn::Modified,
+                MODIFIED_WIDTH,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !shown {
+                continue;
+            }
+            let active = order.column == column && label != "Udział";
+            let arrow = match (active, order.ascending) {
+                (false, _) => "",
+                (true, true) => " ↑",
+                (true, false) => " ↓",
+            };
+            header = header.child(
+                div()
+                    .id(("sort-column", i))
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .truncate()
+                    .hover(|el| el.text_color(color(INK)))
+                    .when(i == 0, |el| el.flex_1().min_w_0())
+                    .when(i != 0, |el| el.flex_none().w(px(width)).text_right())
+                    .when(active, |el| el.text_color(color(LINK)))
+                    .child(format!("{label}{arrow}"))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.model.sort_rows(column);
+                        v.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        v.scroll_list_to_selected();
+                        cx.notify();
+                    })),
+            );
+        }
         let mut column = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
+            .w(px(width))
+            .h(px(height))
             .min_h_0()
-            .child(view_header(header_left, Some("Rozmiar ↓")));
+            .child(header);
 
         let mut wrapper = div()
             .id("rows-list")
@@ -984,16 +2166,13 @@ impl AppView {
             .flex()
             .flex_col()
             .flex_1()
-            .min_h_0()
-            .px(px(4.))
-            .py(px(2.));
+            .min_h_0();
 
         if count == 0 {
             let filter_active = self.model.filter_active();
             let coverage = self.model.coverage();
             let total_entries = self.model.filter_view().total_entries;
             let scanning = self.model.is_scanning();
-            let can_up = self.model.breadcrumb().len() > 1;
             let kind = list_empty_kind(
                 scanning,
                 total_entries,
@@ -1002,44 +2181,20 @@ impl AppView {
                 coverage.issue_count(),
                 coverage.status,
             );
-            let (title, body): (&str, Option<&str>) = match kind {
-                ListEmptyKind::Scanning => {
-                    ("Skanowanie…", Some("Szukamy plików w wybranym folderze."))
-                }
-                ListEmptyKind::NoMatches => ("Brak dopasowań w odczytanych danych.", None),
-                ListEmptyKind::NoEntries => ("Brak odczytanych pozycji.", None),
-                ListEmptyKind::EmptyFolder => (
-                    "Ten folder jest pusty.",
-                    if can_up {
-                        Some("Użyj „W górę”, aby wrócić.")
-                    } else {
-                        None
-                    },
-                ),
+            let title = match kind {
+                _ if self.model.loading_list() => "Wczytywanie listy…",
+                ListEmptyKind::Scanning => "Skanowanie…",
+                ListEmptyKind::NoMatches => "Brak dopasowań w odczytanych danych.",
+                ListEmptyKind::NoEntries => "Brak odczytanych pozycji.",
+                ListEmptyKind::EmptyFolder => "Ten folder jest pusty.",
             };
             let mut block = div()
                 .flex()
-                .flex_col()
-                .items_start()
+                .items_center()
                 .gap(px(10.))
-                .max_w(px(440.))
-                .p(px(24.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(INK))
-                        .child(title.to_string()),
-                );
-            if let Some(body) = body {
-                block = block.child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(color(INK_SOFT))
-                        .whitespace_normal()
-                        .child(body.to_string()),
-                );
-            }
+                .p(px(12.))
+                .text_color(color(INK_MUTED))
+                .child(title);
             if kind == ListEmptyKind::NoMatches {
                 block = block.child(action_button(
                     cx,
@@ -1050,27 +2205,67 @@ impl AppView {
                     |model| model.clear_filter(),
                 ));
             }
-            wrapper = wrapper.child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .w_full()
-                    .items_center()
-                    .justify_center()
-                    .child(block),
-            );
+            wrapper = wrapper.child(block);
         } else {
+            // A tile deep inside a folder also points at its row.
+            let related = self.model.selected_branch();
             let list = uniform_list(
                 "rows",
                 count,
                 cx.processor(move |this, range: Range<usize>, _window, cx| {
                     let selection = this.model.selection();
-                    let results_focused = this.model.focus() == Focus::Results;
+                    let focused = this.model.focus() == Focus::Results;
+                    let highlight = match &this.spotlight {
+                        Some(Spotlight::Extension(extension)) => Some(extension.as_str()),
+                        _ => None,
+                    };
                     let mut items = Vec::with_capacity(range.end.saturating_sub(range.start));
                     let rows = this.model.visible_rows(range.clone());
+                    let mut cache = this.row_aria_cache.borrow_mut();
+                    let reusable = cache
+                        .as_ref()
+                        .is_some_and(|cached| Rc::ptr_eq(&cached.rows, &rows));
+                    if !reusable {
+                        let base = rows
+                            .iter()
+                            .map(|row| (row.id, SharedString::from(row_aria_for_row(row, false))))
+                            .collect();
+                        *cache = Some(RowAriaCache {
+                            rows: Rc::clone(&rows),
+                            base,
+                            selected: None,
+                        });
+                    }
+                    let cache = cache.as_mut().expect("row aria cache initialized");
                     for (index, row) in range.zip(rows.iter()) {
                         let selected = selection == Some(Selection::Node(row.id));
-                        items.push(row_element(cx, index, row, selected, results_focused));
+                        let base =
+                            || {
+                                cache.base.get(&row.id).cloned().unwrap_or_else(|| {
+                                    SharedString::from(row_aria_for_row(row, false))
+                                })
+                            };
+                        let aria = if !selected {
+                            base()
+                        } else if let Some((_, text)) =
+                            cache.selected.as_ref().filter(|(id, _)| *id == row.id)
+                        {
+                            text.clone()
+                        } else {
+                            let text = row_aria_selected(&base());
+                            cache.selected = Some((row.id, text.clone()));
+                            text
+                        };
+                        let look = RowLook {
+                            selected,
+                            marked: this.model.is_marked(row.id),
+                            related: related == Some(row.id),
+                            focused,
+                            highlighted: highlight.is_some()
+                                && row.extension.as_deref() == highlight,
+                            columns,
+                        };
+                        items.push(row_element(cx, index, row, look, aria));
                     }
                     items
                 }),
@@ -1085,39 +2280,114 @@ impl AppView {
         column.into_any_element()
     }
 
-    fn render_map(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let viewport = window.viewport_size();
-        let vw = f32::from(viewport.width);
-        let vh = f32::from(viewport.height);
-        let details_open = self.model.details_open();
-        let issues_open = self.model.issues_open();
-        let has_message = self.model.message().is_some();
-        let extra = if self.source_visible() {
-            TOP_BAR_HEIGHT
-        } else {
-            0.
-        } + if self.filters_visible() {
-            FILTER_BAR_HEIGHT
-        } else {
-            0.
-        };
-        let (width, height) = map_geometry(vw, vh - extra, details_open, issues_open, has_message);
+    fn category_strip(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut strip = div()
+            .id("map-categories")
+            .flex()
+            .flex_none()
+            .items_center()
+            .overflow_x_scroll()
+            .w_full()
+            .h(px(LEGEND_HEIGHT))
+            .px(px(6.))
+            .gap(px(2.))
+            .bg(color(SURFACE))
+            .text_size(px(12.));
+        let entries = std::iter::once((FOLDER_FILL, "Foldery", None))
+            .chain(FILE_KINDS.map(|(kind, label)| (default_fill(kind), label, Some(kind))))
+            .chain(std::iter::once((GROUP_FILL, "Pozostałe", None)));
+        for (index, (key, name, kind)) in entries.enumerate() {
+            if key == GROUP_FILL
+                && self.spotlight != Some(Spotlight::Category(key))
+                && !self.model.layout().is_some_and(|s| s.other().is_some())
+            {
+                continue;
+            }
+            let active = self.spotlight == Some(Spotlight::Category(key));
+            let fill = match kind {
+                Some(kind) => kind_fill(kind),
+                None if key == FOLDER_FILL => kind_fill(TileKind::Folder),
+                None => key,
+            };
+            strip = strip.child(
+                div()
+                    .id(("category", index))
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .flex_none()
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(3.))
+                    .when(active, |el| {
+                        el.bg(color(ROW_ACTIVE))
+                            .border_b_1()
+                            .border_color(color(LINK))
+                    })
+                    .hover(|el| el.bg(color(HOVER)))
+                    .child(map_legend(fill, name))
+                    .tooltip(panels::tip(if kind.is_some() {
+                        "Kliknij, aby wyróżnić. Ctrl + klik pokazuje największe pliki"
+                    } else {
+                        "Kliknij, aby wyróżnić"
+                    }))
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        if window.modifiers().control
+                            && let Some(kind) = kind
+                            && !v.model.is_scanning()
+                        {
+                            v.start_report(
+                                Some(crate::analysis::Group::Category(kind)),
+                                name.to_owned(),
+                                cx,
+                            );
+                            return;
+                        }
+                        let next = Spotlight::Category(key);
+                        v.spotlight = (v.spotlight.as_ref() != Some(&next)).then_some(next);
+                        cx.notify();
+                    })),
+            );
+        }
+        strip
+    }
+
+    fn render_map(
+        &mut self,
+        (width, height): (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let key = self
             .model
             .ensure_layout(width, height, window.scale_factor());
-        let header_left = self.model.filter_summary();
+        let filter_view = self.model.filter_view();
+        let header_left = self.filter_summary_text(&filter_view, self.model.filter_active());
         let levels = self.model.map_levels();
+        let levels_text = self.levels_label(levels);
         let controls = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(7.))
-            .child(map_legend(FOLDER_FILL, "Foldery"))
-            .child(map_legend(FILL_VIDEO, "Pliki"))
-            .when(
-                self.model.layout().is_some_and(|s| s.other().is_some()),
-                |bar| bar.child(map_legend(GROUP_FILL, "Pozostałe")),
-            )
+            .when(self.spotlight.is_some(), |bar| {
+                bar.child(
+                    div()
+                        .id("reset-highlight")
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .text_color(color(LINK))
+                        .child(match &self.spotlight {
+                            Some(Spotlight::Extension(e)) => {
+                                format!("Wyróżnione .{} ×", e.to_lowercase())
+                            }
+                            _ => "Wyczyść wyróżnienie ×".to_owned(),
+                        })
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.spotlight = None;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(div().w(px(1.)).h(px(16.)).bg(color(LINE_STRONG)))
             .child(action_button(
                 cx,
@@ -1127,10 +2397,7 @@ impl AppView {
                 ButtonState::new(ButtonKind::Outline).enabled(levels > 1),
                 move |model| model.set_map_levels(levels - 1),
             ))
-            .child(div().text_color(color(INK_SOFT)).child(format!(
-                "{levels} {}",
-                if levels == 1 { "poziom" } else { "poziomy" }
-            )))
+            .child(div().text_color(color(INK_SOFT)).child(levels_text))
             .child(action_button(
                 cx,
                 "map-more",
@@ -1138,6 +2405,9 @@ impl AppView {
                 "Pokaż więcej poziomów (Ctrl++)",
                 ButtonState::new(ButtonKind::Outline).enabled(levels < MAX_MAP_LEVELS),
                 move |model| model.set_map_levels(levels + 1),
+            ))
+            .child(menu_button("map-menu", "Widok ▾", "Opcje mapy").on_click(
+                cx.listener(|v, event: &ClickEvent, _, cx| v.open_map_menu(event.position(), cx)),
             ));
         let column = div()
             .flex()
@@ -1145,10 +2415,17 @@ impl AppView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(view_header(header_left, None).child(controls));
+            .child(view_header(header_left, None).child(controls))
+            .when(self.settings.legend_open, |el| {
+                el.child(self.category_strip(cx))
+            });
         let Some(key) = key else {
             return column
-                .child(map_placeholder("Brak danych do narysowania mapy."))
+                .child(map_placeholder(if self.model.building() {
+                    "Wczytywanie mapy…"
+                } else {
+                    "Brak danych do narysowania mapy."
+                }))
                 .into_any_element();
         };
         let Some(snapshot) = self.model.layout().filter(|snapshot| snapshot.key() == key) else {
@@ -1158,20 +2435,21 @@ impl AppView {
         };
 
         if snapshot.top_level().is_empty() {
-            let message = empty_map_message(
-                self.model.filter_active(),
-                self.model.folder().is_some(),
-                self.model.row_count() > 0,
-            );
+            let message = if self.model.is_scanning() && !self.model.filter_active() {
+                "Odczytywanie rozmiarów plików…"
+            } else {
+                empty_map_message(
+                    self.model.filter_active(),
+                    self.model.folder().is_some(),
+                    self.model.row_count() > 0,
+                )
+            };
             let map = div()
                 .relative()
                 .flex_none()
                 .w(px(width))
                 .h(px(height))
                 .bg(color(CANVAS))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(color(LINE))
                 .overflow_hidden()
                 .child(
                     div()
@@ -1188,13 +2466,16 @@ impl AppView {
             _ => None,
         });
         let (base, reset_hover) = match self.map_cache.as_ref() {
-            Some(cache) if cache.base.key == key && cache.base.levels == levels => {
+            Some(cache) if cache.base.version == self.model.map_version() => {
                 (Rc::clone(&cache.base), false)
             }
             previous => {
-                let changed = previous
-                    .is_some_and(|cache| cache.base.levels != levels || cache.base.key != key);
-                let base = Rc::new(build_map_base(&self.model, snapshot, key, levels));
+                let changed = previous.is_some();
+                let base = Rc::new(build_map_base(
+                    &self.model,
+                    snapshot,
+                    self.settings.tile_counts,
+                ));
                 (base, changed)
             }
         };
@@ -1212,6 +2493,8 @@ impl AppView {
             }
         };
 
+        let first_paint = self.first_paint.clone();
+        let spotlight = self.spotlight.clone();
         let paint_cache = Rc::clone(&cache);
         let hovered_tile = self.hover_tile;
         let bounds_slot = self.map_bounds.clone();
@@ -1228,21 +2511,26 @@ impl AppView {
                         continue;
                     }
                     let hovered = !selected && hovered_tile == Some(paint_tile.id);
+                    let lit = spotlight
+                        .as_ref()
+                        .map(|s| s.covers(paint_tile.category, paint_tile.extension));
                     let fill_color = if selected {
                         paint_tile.selected_fill
+                    } else if !hovered && lit == Some(false) {
+                        color(0x232B32)
                     } else {
                         paint_tile.fill
                     };
                     let border_color = if selected {
                         selected_border
-                    } else if hovered {
+                    } else if hovered || lit == Some(true) {
                         color(EDGE)
                     } else {
                         paint_tile.border
                     };
                     let border_width = if selected {
                         2.0
-                    } else if hovered {
+                    } else if hovered || lit == Some(true) {
                         1.0
                     } else {
                         paint_tile.border_width
@@ -1262,6 +2550,9 @@ impl AppView {
                         );
                     } else {
                         window.paint_quad(fill(quad_bounds, fill_color));
+                    }
+                    if first_paint.get().is_none() {
+                        first_paint.set(Some(std::time::Instant::now()));
                     }
                     if paint_tile.id == TileId::Other {
                         window.paint_quad(fill(quad_bounds, base.other_pattern));
@@ -1297,7 +2588,7 @@ impl AppView {
             let inset_y = if label.centered { 0.0 } else { 2.0 };
             let label_width = (label.rect.w - 2.0 * inset_x).max(0.0);
             let label_height = (label.line_px + if label.second_line.is_some() { 21. } else { 4. })
-                .min(label.rect.h);
+                .min(label.rect.h - inset_y);
             div()
                 .absolute()
                 .left(px(label.rect.x + inset_x))
@@ -1324,10 +2615,10 @@ impl AppView {
                 .when_some(label.second_line.clone(), |el, size| {
                     el.child(
                         div()
-                            .text_size(px(if label.rect.w < 84. { 10. } else { 11. }))
-                            .line_height(px(14.))
+                            .text_size(px(if label.rect.w < 130. { 11.5 } else { 13. }))
+                            .line_height(px(16.))
                             .font_weight(FontWeight::NORMAL)
-                            .text_color(color(if label.centered { 0xFFE0AF } else { INK_SOFT }))
+                            .text_color(color(if label.centered { 0xFFE8C5 } else { INK_SOFT }))
                             .truncate()
                             .child(size),
                     )
@@ -1372,8 +2663,22 @@ impl AppView {
                     }
                 }
                 view.clear_map_hover();
+                view.scroll_list_to_selected();
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    let bounds = view.map_bounds.get();
+                    let hit = view.model.hit_test_tile(
+                        f32::from(event.position.x - bounds.origin.x),
+                        f32::from(event.position.y - bounds.origin.y),
+                    );
+                    if let Some(TileId::Node(id)) = hit {
+                        view.open_menu_for(id, event.position, cx);
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _window, cx| {
                 let bounds = view.map_bounds.get();
                 let hit = if bounds.contains(&event.position) {
@@ -1398,8 +2703,7 @@ impl AppView {
                         view.hover_delay = Some(cx.spawn(async move |entity, cx| {
                             cx.background_executor().timer(MAP_HOVER_DELAY).await;
                             let _ = entity.update(cx, |view, cx| {
-                                if view.hover_tile == hit && view.model.view_mode() == ViewMode::Map
-                                {
+                                if view.hover_tile == hit && view.model.view_mode().shows_map() {
                                     view.hover_ready = true;
                                     cx.notify();
                                 }
@@ -1503,20 +2807,15 @@ impl AppView {
     }
 
     fn hover_node(&self) -> Option<NodeId> {
-        match self.model.view_mode() {
-            ViewMode::Map => match self.hover_tile {
-                Some(TileId::Node(id)) => Some(id),
-                _ => None,
-            },
-            ViewMode::List => self.hover_row,
+        match self.hover_tile {
+            Some(TileId::Node(id)) => Some(id),
+            Some(TileId::Other) => None,
+            None => self.hover_row,
         }
     }
 
     fn request_metadata(&mut self, cx: &mut Context<Self>) {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
+        use std::sync::atomic::{AtomicBool, Ordering};
         let generation = self.model.scan_generation();
         if self.metadata.generation != generation {
             self.requests = [None, None];
@@ -1538,7 +2837,7 @@ impl AppView {
         } else {
             None
         };
-        let list = self.model.view_mode() == ViewMode::List;
+        let list = self.hover_tile.is_none();
         let hover = self
             .hover_node()
             .filter(|v| (list || self.hover_ready) && Some(*v) != detail);
@@ -1597,6 +2896,7 @@ impl AppView {
 
     fn render_details(
         &self,
+        width: f32,
         cx: &mut Context<Self>,
         details: Option<&Details>,
         can_explore: bool,
@@ -1605,11 +2905,10 @@ impl AppView {
         let title = div()
             .flex()
             .items_center()
-            .h(px(24.))
-            .px(px(6.))
-            .rounded(px(4.))
-            .text_size(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
+            .h(px(20.))
+            .px(px(4.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(color(INK))
             .when(focused, |el| el.bg(color(ROW_ACTIVE)))
             .child(if focused {
@@ -1621,19 +2920,18 @@ impl AppView {
             .flex()
             .flex_none()
             .flex_col()
-            .w(px(DETAILS_WIDTH))
+            .w(px(width))
+            .h_full()
             .min_h_0()
             .bg(color(PANEL))
-            .border_l_1()
-            .border_color(color(LINE))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_between()
-                    .h(px(36.))
-                    .px(px(14.))
+                    .h(px(LIST_HEADER_HEIGHT))
+                    .px(px(8.))
                     .border_b_1()
                     .border_color(color(LINE))
                     .child(title)
@@ -1653,9 +2951,9 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(14.))
-            .py(px(12.))
-            .gap(px(10.));
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(7.));
         let Some(details) = details else {
             return panel
                 .child(
@@ -1668,34 +2966,17 @@ impl AppView {
                 )
                 .into_any_element();
         };
-        let name = if details.name.is_empty() {
-            match details.subject {
-                DetailsSubject::Node(id) => self
-                    .model
-                    .node_name(id)
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| "(katalog główny)".to_string()),
-                DetailsSubject::Issue(_) => "(katalog główny)".to_string(),
-            }
-        } else {
-            details.name.clone()
-        };
-        let (kind, extension) = match details.subject {
-            DetailsSubject::Issue(_) => ("Luka pokrycia".to_string(), None),
-            DetailsSubject::Node(_) => details_kind_badge(&name, details.is_dir),
-        };
+        let (path_text, _) = self.selection_texts(details);
+        let text = self.details_text(details);
         let mut kind_line = div()
             .flex()
             .items_center()
             .gap(px(6.))
             .text_size(px(12.))
             .text_color(color(INK_MUTED))
-            .child(kind);
-        if let Some(extension) = extension {
-            kind_line = kind_line.child(extension_badge(
-                &extension,
-                tile_fill(false, false, 0, &name),
-            ));
+            .child(text.kind);
+        if let Some(extension) = &text.extension {
+            kind_line = kind_line.child(extension_badge(extension, text.fill));
         }
         content = content
             .child(
@@ -1704,16 +2985,16 @@ impl AppView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(INK))
                     .whitespace_normal()
-                    .child(name.clone()),
+                    .child(text.name.clone()),
             )
             .child(kind_line)
             .child(
                 div()
                     .font_family(MONO)
-                    .text_size(px(11.5))
+                    .text_size(px(12.5))
                     .text_color(color(INK_MUTED))
                     .whitespace_normal()
-                    .child(details.display_path()),
+                    .child(path_text),
             );
 
         let mut size_section = div().flex().flex_col().gap(px(2.)).child(
@@ -1723,14 +3004,14 @@ impl AppView {
                 .child("Rozmiar"),
         );
         match details.size {
-            SizeState::Known(bytes) => {
+            SizeState::Known(_) => {
                 size_section = size_section.child(
                     div()
                         .font_family(MONO)
                         .text_size(px(16.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(INK))
-                        .child(format_bytes(u128::from(bytes))),
+                        .child(text.known_size.clone().unwrap_or_default()),
                 );
             }
             SizeState::Unknown => {
@@ -1777,7 +3058,7 @@ impl AppView {
                             .text_size(px(12.))
                             .text_color(color(INK_SOFT))
                             .whitespace_normal()
-                            .child(line.clone()),
+                            .child(SharedString::new(line)),
                     );
                 }
             } else {
@@ -1788,22 +3069,21 @@ impl AppView {
                 });
             }
         }
-        if let Some(reason) = &details.reason {
+        if let Some(reason_line) = &text.reason_line {
             content = content.child(
                 div()
                     .text_size(px(12.))
                     .text_color(color(INK_MUTED))
                     .whitespace_normal()
-                    .child(format!("Powód: {reason}")),
+                    .child(reason_line.clone()),
             );
         }
-        if let Some(share) = details.share {
-            let percent = share.fraction() * 100.0;
+        if let Some(share_line) = &text.share_line {
             content = content.child(
                 div()
                     .text_size(px(12.))
                     .text_color(color(INK_MUTED))
-                    .child(format!("Udział: {percent:.1}% z dopasowanych").replace('.', ",")),
+                    .child(share_line.clone()),
             );
         }
 
@@ -1824,7 +3104,7 @@ impl AppView {
                     cx,
                     "btn-open-file",
                     "Otwórz plik",
-                    format!("Otwórz plik {name} w domyślnej aplikacji"),
+                    text.open_file_aria.clone().unwrap_or_default(),
                     ButtonState::new(ButtonKind::Primary),
                     move |model| {
                         model.open_file(id);
@@ -1855,7 +3135,7 @@ impl AppView {
                     cx,
                     "btn-open-folder",
                     "Otwórz folder",
-                    format!("Otwórz folder {name}"),
+                    text.open_folder_aria.clone().unwrap_or_default(),
                     ButtonState::new(ButtonKind::Secondary),
                     move |model| {
                         model.open_folder(id);
@@ -1870,7 +3150,7 @@ impl AppView {
     fn render_issues(&self, cx: &mut Context<Self>) -> AnyElement {
         let focused = self.model.focus() == Focus::Issues;
         let count = self.model.issue_count();
-        let title = format!("{}Pominięcia ({count})", if focused { "▸ " } else { "" });
+        let title = self.issue_title(count, focused);
         let header = div()
             .flex()
             .flex_none()
@@ -1964,8 +3244,11 @@ impl AppView {
     }
 
     fn render_message(&self, cx: &mut Context<Self>) -> AnyElement {
-        let message = self.model.message().unwrap_or_default().to_string();
-        let text = format!("Błąd: {message}");
+        let (text, tone) = match (self.model.message(), &self.notice) {
+            (Some(message), _) => (SharedString::from(message.to_owned()), ERROR),
+            (None, Some(notice)) => (notice.clone(), INK_SOFT),
+            (None, None) => (SharedString::default(), INK_SOFT),
+        };
         div()
             .id("message-bar")
             .role(Role::Status)
@@ -1986,17 +3269,23 @@ impl AppView {
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(color(ERROR))
+                    .text_color(color(tone))
                     .child(text),
             )
-            .child(action_button(
-                cx,
-                "btn-message-ok",
-                "OK",
-                "Zamknij komunikat",
-                ButtonState::new(ButtonKind::GhostSmall),
-                |model| model.clear_message(),
-            ))
+            .child(
+                action_button(
+                    cx,
+                    "btn-message-ok",
+                    "OK",
+                    "Zamknij komunikat",
+                    ButtonState::new(ButtonKind::GhostSmall),
+                    |model| model.clear_message(),
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.notice = None;
+                    cx.notify();
+                })),
+            )
             .into_any_element()
     }
 
@@ -2006,18 +3295,26 @@ impl AppView {
         details: Option<&Details>,
         can_explore: bool,
     ) -> AnyElement {
-        let path = details
-            .map(|d| d.display_path())
-            .unwrap_or_else(|| "Wybierz źródło skanowania".into());
-        let mut info = String::new();
-        if let Some(d) = details {
-            if let SizeState::Known(bytes) = d.size {
-                info = format_bytes(u128::from(bytes));
-            }
-            if let Some(share) = d.share {
-                info.push_str(&format!("  ·  {:.1}%", share.fraction() * 100.).replace('.', ","));
-            }
-        }
+        let (path, info) = match details {
+            Some(d) => self.selection_texts(d),
+            None => (
+                SharedString::new_static("Wybierz źródło skanowania"),
+                SharedString::default(),
+            ),
+        };
+        let (marked, marked_bytes) = self.model.marked_summary();
+        let (path, info) = if marked > 1 {
+            (
+                SharedString::from(format!(
+                    "Zaznaczono {} pozycji",
+                    format_count(marked as u64)
+                )),
+                SharedString::from(format_bytes(marked_bytes)),
+            )
+        } else {
+            (path, info)
+        };
+        let can_recycle = !self.model.is_scanning() && !self.model.chosen().is_empty();
         let can_zoom = details.is_some_and(|d| {
             d.is_dir
                 && matches!(d.subject,DetailsSubject::Node(id) if Some(id)!=self.model.folder())
@@ -2033,6 +3330,19 @@ impl AppView {
             .text_size(px(12.))
             .child(div().flex_1().min_w_0().truncate().child(path))
             .child(div().flex_none().text_color(color(INK_MUTED)).child(info))
+            .child(
+                action_button(
+                    cx,
+                    "quick-recycle",
+                    "Do Kosza…",
+                    "Przenieś zaznaczenie do Kosza po potwierdzeniu (Delete)",
+                    ButtonState::new(ButtonKind::Ghost).enabled(can_recycle),
+                    |_| {},
+                )
+                .when(can_recycle, |el| {
+                    el.on_click(cx.listener(|v, _, _, cx| v.run(Command::Recycle, cx)))
+                }),
+            )
             .child(action_button(
                 cx,
                 "zoom-folder",
@@ -2047,7 +3357,7 @@ impl AppView {
                 cx,
                 "btn-show-details",
                 "Szczegóły",
-                "Przełącz panel szczegółów",
+                "Panel szczegółów (Ctrl+P)",
                 ButtonState::new(ButtonKind::Ghost).active(self.model.details_open()),
                 |model| model.toggle_details(),
             ));
@@ -2056,7 +3366,7 @@ impl AppView {
                 cx,
                 "quick-explorer",
                 "Pokaż w Eksploratorze",
-                "Pokaż w Eksploratorze",
+                "Pokaż w Eksploratorze (Ctrl+E)",
                 ButtonState::new(ButtonKind::Outline).enabled(can_explore),
                 |model| {
                     model.show_in_explorer();
@@ -2066,18 +3376,15 @@ impl AppView {
         bar.into_any_element()
     }
 
-    fn render_status_bar(&self) -> AnyElement {
-        let status = self.model.status_view();
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let texts = self.status_texts();
         let phase = self
             .model
             .scan_generation()
             .map(|_| self.model.coverage().status);
         let (dot_color, label_color) = phase_colors(phase);
         let elapsed = self.model.elapsed_text();
-        let status_aria = match &elapsed {
-            Some(text) => format!("{}, czas {text}", status.phase_label),
-            None => status.phase_label.clone(),
-        };
+        let (elapsed_label, status_aria) = self.status_line_texts(&texts, elapsed);
         let mut left = div()
             .id("scan-status")
             .role(Role::Status)
@@ -2097,18 +3404,19 @@ impl AppView {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(11.5))
+                    .text_size(px(12.5))
                     .text_color(color(label_color))
-                    .child(status.phase_label.clone()),
+                    .child(texts.phase_label.clone()),
             );
-        if !status.detail.is_empty()
-            && !matches!(phase, Some(ScanPhase::Complete | ScanPhase::Partial))
+        if !texts.detail.is_empty()
+            && (!matches!(phase, Some(ScanPhase::Complete | ScanPhase::Partial))
+                || texts.view.show_result_detail)
         {
             left = left
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(color(INK_DIM))
                         .child("·"),
                 )
@@ -2116,9 +3424,9 @@ impl AppView {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(color(INK_DIM))
-                        .child(status.detail.clone()),
+                        .child(texts.detail.clone()),
                 );
         }
         let counts = div()
@@ -2130,14 +3438,14 @@ impl AppView {
                 div()
                     .font_family(MONO)
                     .text_color(color(INK_MUTED))
-                    .child(format_count(status.files)),
+                    .child(texts.files.clone()),
             )
             .child(div().text_color(color(INK_DIM)).child("plików ·"))
             .child(
                 div()
                     .font_family(MONO)
                     .text_color(color(INK_MUTED))
-                    .child(format_count(status.directories)),
+                    .child(texts.directories.clone()),
             )
             .child(div().text_color(color(INK_DIM)).child("katalogów"));
         let mut bar = div()
@@ -2151,18 +3459,50 @@ impl AppView {
             .bg(color(0x20252A))
             .border_t_1()
             .border_color(color(LINE))
-            .text_size(px(11.5))
+            .text_size(px(12.5))
             .child(left);
-        if let Some(text) = elapsed {
+        if let Some(progress) = self.model.mft_progress() {
+            bar = bar.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(color(LINE_STRONG))
+                            .child(
+                                div()
+                                    .w(px(progress as f32))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(color(LINK)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_color(color(INK))
+                            .child(format!("{progress}%")),
+                    ),
+            );
+        }
+        if let Some(label) = elapsed_label {
             bar = bar.child(
                 div()
                     .flex_none()
-                    .text_size(px(11.5))
+                    .text_size(px(12.5))
                     .text_color(color(INK_DIM))
-                    .child(elapsed_label(&text)),
+                    .child(label),
             );
         }
-        let hover = if self.model.view_mode() == ViewMode::Map {
+        if let Some(work) = self.background_work(cx) {
+            bar = bar.child(work);
+        }
+        let hover = if self.model.view_mode().shows_map() {
             match self.hover_tile {
                 Some(TileId::Node(id)) => self
                     .model
@@ -2197,17 +3537,62 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.model.view_mode() != ViewMode::List || self.list_folder != self.model.folder() {
+        if self.report.as_ref().is_some_and(|p| {
+            self.model.focus() != Focus::Results
+                || Some(p.key) != self.model.scan_generation().zip(self.model.folder())
+        }) {
+            self.report = None;
+        }
+        self.follow_structure();
+        self.await_view(cx);
+        if self.paint_generation != self.model.scan_generation() {
+            self.spotlight = None;
+            self.paint_generation = self.model.scan_generation();
+            self.first_paint = Rc::new(Cell::new(None));
+            // A click can arrive just after the idle timer started. Wake the
+            // first frames separately, then leave ordinary refresh throttled.
+            if let Some(id) = self.paint_generation {
+                cx.spawn(async move |entity, cx| {
+                    for _ in 0..15 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                        if !matches!(
+                            entity.update(cx, |view, cx| {
+                                if view.model.scan_generation() != Some(id)
+                                    || view.first_paint.get().is_some()
+                                    || !view.model.is_scanning()
+                                {
+                                    return false;
+                                }
+                                if view.model.poll() {
+                                    cx.notify();
+                                }
+                                true
+                            }),
+                            Ok(true)
+                        ) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
+        if !self.model.view_mode().shows_list() || self.list_folder != self.model.folder() {
             self.hover_row = None;
         }
-        if self.model.view_mode() != ViewMode::Map || self.model.is_scanning() {
+        if !self.model.view_mode().shows_map() || self.model.is_scanning() {
             self.clear_map_hover();
         }
         self.request_metadata(cx);
+        self.follow_folder();
+        let frame = self.frame(window);
         let details = self.model.details();
         let can_explore = details.is_some() && self.model.can_explore();
         let mut root = div()
             .id("app-root")
+            .relative()
             .size_full()
             .overflow_hidden()
             .flex()
@@ -2224,20 +3609,28 @@ impl Render for AppView {
             root = root.child(self.render_top_bar(cx));
         }
         root = root.child(self.render_toolbar(cx));
-        if self.filters_visible() {
+        if self.pins_visible() {
+            root = root.child(self.pin_bar(cx));
+        }
+        if self.report.is_none() && self.filters_visible() {
             root = root.child(self.render_filter_bar(cx));
         }
         root = root
-            .child(self.render_main(window, cx, details.as_ref(), can_explore))
-            .child(self.render_selection(cx, details.as_ref(), can_explore));
+            .child(self.render_main(frame, window, cx, details.as_ref(), can_explore))
+            .when(self.report.is_none(), |root| {
+                // The bar acts on the list, which a report hides.
+                root.child(self.render_selection(cx, details.as_ref(), can_explore))
+            });
         if self.model.issues_open() {
             root = root.child(self.render_issues(cx));
         }
-        if self.model.message().is_some() {
+        if self.model.message().is_some() || self.notice.is_some() {
             root = root.child(self.render_message(cx));
         }
-        root = root.child(self.render_status_bar());
-        root
+        root.child(self.render_status_bar(cx))
+            .children(self.drag_overlay(frame, cx))
+            .children(self.render_menu(window, cx))
+            .children(self.render_dialog(cx))
     }
 }
 
@@ -2284,6 +3677,7 @@ fn action_button(
 ) -> Stateful<Div> {
     let label = label.into().into_shared();
     let aria = aria.into().into_shared();
+    let hint = (aria != label).then(|| aria.clone());
     let (height, pad, radius, font_size, weight, mono) = match state.kind {
         ButtonKind::Outline | ButtonKind::Drive => (
             24.0,
@@ -2295,7 +3689,7 @@ fn action_button(
         ),
         ButtonKind::Primary => (26.0, 10.0, 5.0, 12.5, FontWeight::SEMIBOLD, false),
         ButtonKind::Secondary => (26.0, 10.0, 5.0, 12.5, FontWeight::NORMAL, false),
-        ButtonKind::Ghost => (24.0, 8.0, 5.0, 12.0, FontWeight::NORMAL, false),
+        ButtonKind::Ghost => (26.0, 7.0, 4.0, 13.0, FontWeight::MEDIUM, false),
         ButtonKind::GhostSmall => (22.0, 6.0, 4.0, 11.5, FontWeight::NORMAL, false),
     };
     let mut element = div()
@@ -2315,6 +3709,7 @@ fn action_button(
         .when(!state.enabled, |el| {
             el.opacity(0.45).aria_description("Przycisk wyłączony")
         })
+        .when_some(hint, |el, hint| el.tooltip(panels::tip(hint)))
         .child(label);
     if mono {
         element = element.font_family(MONO);
@@ -2392,6 +3787,26 @@ fn action_button(
     }))
 }
 
+/// Button that opens a menu at the pointer.
+fn menu_button(id: &'static str, label: &'static str, hint: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(hint)
+        .tooltip(panels::tip(hint))
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(22.))
+        .px(px(7.))
+        .rounded(px(3.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(color(INK_MUTED))
+        .hover(|el| el.bg(color(BUTTON_HOVER)).text_color(color(INK)))
+        .child(label)
+}
+
 fn segment_button(
     cx: &mut Context<AppView>,
     id: &'static str,
@@ -2404,6 +3819,7 @@ fn segment_button(
         .id(id)
         .role(Role::Tab)
         .aria_label(SharedString::new_static(aria))
+        .tooltip(panels::tip(aria))
         .aria_selected(active)
         .flex()
         .flex_none()
@@ -2430,9 +3846,23 @@ fn segment_button(
             .hover(|style| style.bg(color(HOVER)).text_color(color(INK)));
     }
     element.on_click(cx.listener(move |view, _, _, cx| {
+        view.report = None;
         action(&mut view.model);
         cx.notify();
     }))
+}
+
+fn field_caption(label: &'static str, focused: bool) -> &'static str {
+    if !focused {
+        return label;
+    }
+    match label {
+        "Źródło" => "▸ Źródło",
+        "Nazwa" => "▸ Nazwa",
+        "Rozszerzenie" => "▸ Rozszerzenie",
+        "Rozmiar" => "▸ Rozmiar",
+        _ => label,
+    }
 }
 
 fn text_field(cx: &mut Context<AppView>, spec: FieldSpec) -> AnyElement {
@@ -2445,8 +3875,7 @@ fn text_field(cx: &mut Context<AppView>, spec: FieldSpec) -> AnyElement {
         focused,
         width,
     } = spec;
-    let marker = if focused { "▸ " } else { "" };
-    let caption = format!("{marker}{label}");
+    let caption = field_caption(label, focused);
     let display = if value.is_empty() {
         div()
             .text_color(color(INK_DIM))
@@ -2496,7 +3925,7 @@ fn text_field(cx: &mut Context<AppView>, spec: FieldSpec) -> AnyElement {
     row.child(
         div()
             .flex_none()
-            .text_size(px(11.5))
+            .text_size(px(12.5))
             .text_color(color(INK_DIM))
             .child(caption),
     )
@@ -2544,7 +3973,7 @@ fn extension_badge(label: &str, fill: u32) -> Div {
         .flex_none()
         .max_w(px(60.))
         .font_family(MONO)
-        .text_size(px(10.5))
+        .text_size(px(11.5))
         .text_color(color(INK))
         .bg(color(fill))
         .rounded(px(3.))
@@ -2585,27 +4014,85 @@ fn row_aria(
     aria
 }
 
-fn row_element(
-    cx: &mut Context<AppView>,
-    index: usize,
-    row: &Row,
-    selected: bool,
-    results_focused: bool,
-) -> Stateful<Div> {
-    let aria = row_aria(
+fn row_aria_for_row(row: &Row, selected: bool) -> String {
+    row_aria(
         selected,
         row.is_dir,
         &row.name,
         row.extension.as_deref(),
         &row.size_text,
         row.is_unresolved,
-    );
+    )
+}
+
+fn row_aria_selected(base: &SharedString) -> SharedString {
+    SharedString::from(format!("▸ {base}"))
+}
+
+/// Appearance of one list row, separate from its data.
+#[derive(Clone, Copy)]
+struct RowLook {
+    selected: bool,
+    marked: bool,
+    related: bool,
+    focused: bool,
+    highlighted: bool,
+    columns: Columns,
+}
+
+const COLUMN_GAP: f32 = 10.;
+const KIND_WIDTH: f32 = 58.;
+const SIZE_WIDTH: f32 = 84.;
+const SHARE_WIDTH: f32 = 98.;
+const FILES_WIDTH: f32 = 76.;
+const MODIFIED_WIDTH: f32 = 116.;
+const NAME_MIN: f32 = 170.;
+
+/// Drops optional columns until the name keeps a readable width.
+fn visible_columns(width: f32, mut columns: Columns) -> Columns {
+    fn used(c: Columns) -> f32 {
+        [
+            (true, NAME_MIN),
+            (true, SIZE_WIDTH),
+            (c.kind, KIND_WIDTH),
+            (c.allocated, SIZE_WIDTH),
+            (c.share, SHARE_WIDTH),
+            (c.files, FILES_WIDTH),
+            (c.modified, MODIFIED_WIDTH),
+        ]
+        .into_iter()
+        .filter(|c| c.0)
+        .map(|c| c.1 + COLUMN_GAP)
+        .sum::<f32>()
+            + 16.
+    }
+    let drops: [fn(&mut Columns); 5] = [
+        |c| c.modified = false,
+        |c| c.files = false,
+        |c| c.kind = false,
+        |c| c.share = false,
+        |c| c.allocated = false,
+    ];
+    for drop in drops {
+        if used(columns) <= width {
+            break;
+        }
+        drop(&mut columns);
+    }
+    columns
+}
+
+fn row_element(
+    cx: &mut Context<AppView>,
+    index: usize,
+    row: &Row,
+    look: RowLook,
+    aria: SharedString,
+) -> Stateful<Div> {
+    let RowLook {
+        selected, columns, ..
+    } = look;
     let (badge_label, badge_fill) = row_badge(&row.name, row.is_dir, row.extension.as_deref());
-    let display_name = if selected {
-        format!("▸ {}", row.name)
-    } else {
-        row.name.clone()
-    };
     let row_id = row.id;
     let is_dir = row.is_dir;
     let mut element = div()
@@ -2624,96 +4111,139 @@ fn row_element(
         }))
         .role(Role::ListItem)
         .aria_label(aria)
-        .aria_selected(selected)
+        .aria_selected(selected || look.marked)
         .flex()
         .flex_none()
         .items_center()
         .w_full()
         .h(px(LIST_ROW_HEIGHT))
-        .px(px(8.))
-        .gap(px(8.))
-        .rounded(px(4.))
+        .px(px(7.))
+        .gap(px(COLUMN_GAP))
         .border_1()
-        .border_color(if selected && results_focused {
+        .border_color(if selected && look.focused {
             color(LINK)
+        } else if look.related && !selected {
+            color(LINE_STRONG)
         } else {
             transparent_black()
         })
-        .bg(if selected {
+        .bg(if selected || look.marked {
             color(ROW_ACTIVE)
+        } else if index.is_multiple_of(2) {
+            color(SURFACE)
         } else {
-            transparent_black()
+            color(CANVAS)
         })
         .cursor_pointer()
-        .when(!selected, |el| el.hover(|style| style.bg(color(HOVER))))
-        .child(
+        .when(!selected && !look.marked, |el| {
+            el.hover(|style| style.bg(color(HOVER)))
+        });
+    if columns.kind {
+        element = element.child(
             div()
                 .flex()
                 .items_center()
                 .flex_none()
-                .w(px(64.))
+                .w(px(KIND_WIDTH))
                 .overflow_hidden()
                 .child(match badge_fill {
                     Some(fill) => extension_badge(badge_label, fill),
                     None => div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.))
                         .text_color(color(INK_DIM))
                         .child(SharedString::new(badge_label)),
                 }),
-        )
+        );
+    }
+    element = element
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_size(px(13.))
-                .text_color(color(INK))
-                .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
-                .child(display_name),
+                .text_color(color(if look.highlighted { WARNING } else { INK }))
+                .when(is_dir, |el| el.font_weight(FontWeight::MEDIUM))
+                .child(SharedString::new(&row.name)),
         )
         .child(
+            panels::number(SharedString::new(&row.size_text), SIZE_WIDTH)
+                .text_color(color(if row.is_unresolved { WARNING } else { INK })),
+        );
+    if columns.allocated {
+        element = element.child(panels::number(
+            row.allocated
+                .map_or("—".into(), |n| format_bytes(u128::from(n))),
+            SIZE_WIDTH,
+        ));
+    }
+    if columns.share {
+        let percent = match row.share {
+            Some(0) if row.bytes.unwrap_or_default() > 0 => "<0,1%".to_owned(),
+            Some(n) => format!("{},{}%", n / 10, n % 10),
+            None => "—".to_owned(),
+        };
+        let fill = (44. * f32::from(row.share.unwrap_or_default()) / 1000.).min(44.);
+        element = element.child(
             div()
-                .flex()
                 .flex_none()
+                .flex()
                 .items_center()
-                .gap(px(6.))
+                .justify_between()
+                .w(px(SHARE_WIDTH))
                 .child(
                     div()
-                        .flex_none()
-                        .font_family(MONO)
-                        .text_size(px(12.5))
-                        .text_color(if selected {
-                            color(INK)
-                        } else {
-                            color(INK_MUTED)
-                        })
-                        .child(row.size_text.clone()),
+                        .w(px(44.))
+                        .h(px(6.))
+                        .bg(color(LINE))
+                        .child(div().h_full().w(px(fill)).bg(color(LINK))),
                 )
-                .when(row.is_unresolved, |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(color(INK_DIM))
-                            .child("· nierozstrzygnięte"),
-                    )
-                }),
+                .child(panels::number(percent, 48.)),
         );
-    element = element.on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
-        if event.click_count() >= 2 {
-            view.model.select_node(row_id);
+    }
+    if columns.files {
+        element = element.child(panels::number(
             if is_dir {
-                view.model.open_folder(row_id);
+                format_count(row.files)
             } else {
-                view.model.open_file(row_id);
-            }
-        } else {
-            view.model.select_node(row_id);
-            view.model.set_focus(Focus::Results);
-        }
-        cx.notify();
-    }));
+                String::new()
+            },
+            FILES_WIDTH,
+        ));
+    }
+    if columns.modified {
+        element = element.child(panels::number(
+            crate::metadata::stamp(row.modified),
+            MODIFIED_WIDTH,
+        ));
+    }
     element
+        .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+            let modifiers = event.modifiers();
+            if modifiers.control {
+                view.model.toggle_mark(index, row_id);
+            } else if modifiers.shift {
+                view.model.mark_range(index);
+            } else {
+                view.model.select_visible_row(index, row_id);
+                if event.click_count() >= 2 {
+                    if is_dir {
+                        view.model.open_folder(row_id);
+                    } else {
+                        view.model.open_file(row_id);
+                    }
+                } else {
+                    view.model.set_focus(Focus::Results);
+                }
+            }
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                view.open_menu_for(row_id, event.position, cx);
+            }),
+        )
 }
 
 fn issue_element(
@@ -2758,7 +4288,7 @@ fn issue_element(
                 .min_w_0()
                 .truncate()
                 .font_family(MONO)
-                .text_size(px(11.5))
+                .text_size(px(12.5))
                 .text_color(color(INK))
                 .child(path_text),
         )
@@ -2766,9 +4296,9 @@ fn issue_element(
             div()
                 .flex_none()
                 .truncate()
-                .text_size(px(11.5))
+                .text_size(px(12.5))
                 .text_color(color(INK_DIM))
-                .child(issue.reason.clone()),
+                .child(SharedString::new(&issue.reason)),
         )
         .on_click(cx.listener(move |view, _, _, cx| {
             view.model.select_issue(index);
@@ -2792,12 +4322,6 @@ fn double_click_action(hit: Option<TileId>, is_dir: Option<bool>) -> DoubleClick
         Some(false) => DoubleClickAction::OpenFile,
         None => DoubleClickAction::None,
     }
-}
-
-fn extension_in(ext: &str, candidates: &[&str]) -> bool {
-    candidates
-        .iter()
-        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
 /// Raw extension slice after the last dot, matching `normalized_extension`
@@ -2827,69 +4351,58 @@ fn tile_kind(name: &str, is_dir: bool) -> TileKind {
     let Some(ext) = raw_extension(name) else {
         return TileKind::Other;
     };
-    if extension_in(
-        ext,
-        &[
-            "zip", "rar", "7z", "tar", "gz", "xz", "bz2", "tgz", "iso", "cab",
-        ],
-    ) {
-        TileKind::Archive
-    } else if extension_in(
-        ext,
-        &[
-            "mp4", "mkv", "avi", "mov", "wmv", "webm", "flv", "m4v", "mpg", "mpeg", "ts", "m2ts",
-        ],
-    ) {
-        TileKind::Video
-    } else if extension_in(
-        ext,
-        &[
-            "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "svg", "ico", "psd", "raw",
-            "heic", "avif",
-        ],
-    ) {
-        TileKind::Image
-    } else if extension_in(
-        ext,
-        &[
-            "mp3", "wav", "flac", "aac", "ogg", "wma", "m4a", "opus", "mid",
-        ],
-    ) {
-        TileKind::Audio
-    } else if extension_in(
-        ext,
-        &[
-            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt", "ods",
-            "odp", "csv",
-        ],
-    ) {
-        TileKind::Document
-    } else if extension_in(
-        ext,
-        &[
-            "rs", "py", "js", "ts", "tsx", "jsx", "c", "h", "cpp", "hpp", "cs", "java", "go", "rb",
-            "php", "json", "toml", "yaml", "yml", "xml", "html", "css", "scss", "sh", "ps1", "bat",
-            "cmd", "sql", "lock", "ini", "cfg",
-        ],
-    ) {
-        TileKind::Code
-    } else if extension_in(
-        ext,
-        &[
-            "exe", "dll", "msi", "sys", "bin", "so", "dylib", "com", "scr", "appx", "msix",
-        ],
-    ) {
-        TileKind::Application
-    } else {
-        TileKind::Other
-    }
+    crate::analysis::kinds::classify(ext)
 }
 
 fn tile_fill(is_other: bool, is_dir: bool, _depth: u8, name: &str) -> u32 {
     if is_other {
         return GROUP_FILL;
     }
-    match tile_kind(name, is_dir) {
+    kind_fill(tile_kind(name, is_dir))
+}
+/// Built-in fills in the order of [`TileKind`].
+const DEFAULT_FILLS: [u32; 9] = [
+    FOLDER_FILL,
+    FILL_ARCHIVE,
+    FILL_VIDEO,
+    FILL_IMAGE,
+    FILL_AUDIO,
+    FILL_DOCUMENT,
+    FILL_CODE,
+    FILL_APPLICATION,
+    FILL_OTHER,
+];
+static PALETTE: [std::sync::atomic::AtomicU32; 9] =
+    [const { std::sync::atomic::AtomicU32::new(u32::MAX) }; 9];
+
+/// Applies user colours. `None` restores the built-in fill of a category.
+fn set_palette(colors: &[Option<u32>; 9]) {
+    for (slot, value) in PALETTE.iter().zip(colors) {
+        slot.store(
+            value.unwrap_or(u32::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+fn kind_fill(kind: TileKind) -> u32 {
+    match PALETTE[kind as usize].load(std::sync::atomic::Ordering::Relaxed) {
+        u32::MAX => default_fill(kind),
+        custom => custom,
+    }
+}
+
+/// Darkens every channel without wrapping, whatever the base colour is.
+fn darken(fill: u32, step: u32) -> u32 {
+    [16, 8, 0].into_iter().fold(0, |out, shift| {
+        let channel = (fill >> shift) & 0xFF;
+        let part = (step >> shift) & 0xFF;
+        out | (channel.saturating_sub(part) << shift)
+    })
+}
+
+fn default_fill(kind: TileKind) -> u32 {
+    match kind {
         TileKind::Folder => FOLDER_FILL,
         TileKind::Archive => FILL_ARCHIVE,
         TileKind::Video => FILL_VIDEO,
@@ -3031,6 +4544,24 @@ fn tile_measure(size: &str, share: Option<u16>) -> String {
     }
 }
 
+fn with_files(measure: String, files: Option<u64>) -> String {
+    match files {
+        Some(n) => format!("{measure} · {} pl.", format_count(n)),
+        None => measure,
+    }
+}
+
+fn file_caption(name: &str, width: f32, font: f32) -> String {
+    let capacity = ((width - 12.) / (font * 0.59)) as usize;
+    if capacity < 8 || name.chars().count() <= capacity {
+        return name.to_owned();
+    }
+    let tail = (capacity / 2).min(9);
+    let start = name.char_indices().nth(capacity - tail - 1).unwrap().0;
+    let end = name.char_indices().rev().nth(tail - 1).unwrap().0;
+    format!("{}…{}", &name[..start], &name[end..])
+}
+
 fn folder_caption(name: &str, measure: &str, width: f32, font: f32) -> String {
     let capacity = ((width - 14.) / (font * 0.59)) as usize;
     let available = capacity.saturating_sub(measure.chars().count() + 3);
@@ -3045,12 +4576,7 @@ fn folder_caption(name: &str, measure: &str, width: f32, font: f32) -> String {
     }
 }
 
-fn build_map_base(
-    model: &AppModel,
-    snapshot: &NestedSnapshot,
-    key: LayoutKey,
-    levels: u8,
-) -> MapBase {
+fn build_map_base(model: &AppModel, snapshot: &NestedSnapshot, counts: bool) -> MapBase {
     let tiles = snapshot.tiles();
     let tile_count = tiles.len();
     let other_count = snapshot.other().map_or(0, |other| other.len());
@@ -3075,13 +4601,33 @@ fn build_map_base(
             TileId::Other => ("", "", false, None, false),
         };
         let base_fill = tile_fill(is_other, is_dir, tile.depth, name);
-        let fill_u32 = if is_dir {
-            match tile.depth {
-                0 => base_fill,
-                1 => 0x714D30,
-                2 => 0x62422D,
-                _ => 0x553826,
+        let category = if is_other {
+            GROUP_FILL
+        } else {
+            default_fill(tile_kind(name, is_dir))
+        };
+        let extension = raw_extension(name)
+            .filter(|_| !is_dir && !is_other)
+            .map_or(0, extension_key);
+        let files = match tile.id {
+            TileId::Node(id) if counts && is_dir && tile.rect.w >= 150. => {
+                model.tile_meta(id).map(|meta| meta.files)
             }
+            _ => None,
+        };
+        let fill_u32 = if is_dir {
+            let tone = name
+                .bytes()
+                .rev()
+                .take(16)
+                .fold(0usize, |x, b| x.wrapping_mul(31).wrapping_add(b as usize))
+                % 5;
+            let base = if base_fill == FOLDER_FILL {
+                [FOLDER_FILL, 0x76513E, 0x805046, 0x756039, 0x785339][tone]
+            } else {
+                darken(base_fill, tone as u32 * 0x030303)
+            };
+            darken(base, u32::from(tile.depth.min(3)) * 0x0B0906)
         } else if !is_other {
             // Subtle variations separate adjacent files even when their borders are culled.
             let shade = name
@@ -3090,15 +4636,17 @@ fn build_map_base(
                 .take(12)
                 .fold(0u32, |v, b| v.wrapping_mul(31).wrapping_add(u32::from(b)))
                 % 4;
-            base_fill - shade * 0x030403
+            darken(base_fill, shade * 0x030403)
         } else {
             base_fill
         };
         let fill = color(fill_u32);
-        let selected_fill = if is_dir { color(0x91622D) } else { fill };
+        let selected_fill = if is_dir { color(0x765122) } else { fill };
         let border = color(tile_border_color(false, is_other, tile.depth));
         let border_width = tile_border_width(false, tile.rect.w.min(tile.rect.h));
         paints.push(TilePaint {
+            category,
+            extension,
             id: tile.id,
             rect: tile.rect,
             fill,
@@ -3110,39 +4658,45 @@ fn build_map_base(
         let Some((font_px, line_px, show_size)) = label_tier(tile.rect, tile.depth) else {
             continue;
         };
-        let (font_px, line_px) = if is_dir {
-            (font_px.min(13.), line_px.min(15.))
-        } else {
-            (font_px.min(14.), line_px.min(17.))
-        };
+        let mut label_rect = tile.rect;
+        if expanded {
+            label_rect.h = model.map_header_height(tile.rect).min(tile.rect.h);
+        }
+        if label_rect.h < 16. || label_rect.w < 48. {
+            continue;
+        }
+        let line_px = line_px.clamp(14., 23.).min(label_rect.h - 2.);
+        let font_px = font_px.clamp(11.5, 19.).min(line_px - 2.);
         let two_lines =
-            !expanded && !is_other && tile.rect.w >= 60. && tile.rect.h >= line_px + 18.;
+            !expanded && !is_other && tile.rect.w >= 78. && tile.rect.h >= line_px + 21.;
         let text = if is_other {
             format!("Pozostałe ({other_count})")
         } else if is_dir && !two_lines && (show_size || tile.rect.w >= 108.) {
-            let measure = tile_measure(size_text, share.filter(|_| tile.rect.w >= 210.));
+            let measure = with_files(
+                tile_measure(size_text, share.filter(|_| tile.rect.w >= 210.)),
+                files.filter(|_| tile.rect.w >= 260.),
+            );
             folder_caption(name, &measure, tile.rect.w, font_px)
+        } else if !is_dir {
+            file_caption(name, tile.rect.w, font_px)
         } else {
             name.to_owned()
         };
         let weight = if is_dir {
             FontWeight::SEMIBOLD
         } else {
-            FontWeight::NORMAL
+            FontWeight::MEDIUM
         };
-        let label_color = if is_dir {
-            0xFFF1D8
-        } else if tile.depth == 0 {
-            INK
-        } else {
-            INK_SOFT
-        };
-        let selected_color = if is_dir { 0xFFF1D8 } else { INK };
+        let label_color = if is_dir { 0xFFF1D8 } else { INK };
+        let selected_color = label_color;
         candidates.push(LabelCandidate {
             id: tile.id,
             centered: is_dir,
-            second_line: two_lines.then(|| tile_measure(size_text, share).into()),
-            rect: tile.rect,
+            second_line: two_lines.then(|| {
+                let measure = tile_measure(size_text, share.filter(|_| tile.rect.w >= 145.));
+                with_files(measure, files.filter(|_| tile.rect.w >= 200.)).into()
+            }),
+            rect: label_rect,
             text: text.into(),
             font_px,
             line_px,
@@ -3156,8 +4710,7 @@ fn build_map_base(
     }
     candidates.sort_unstable_by(label_candidate_order);
     MapBase {
-        key,
-        levels,
+        version: model.map_version(),
         paints,
         labels: candidates,
         aria_label: format!(
@@ -3178,7 +4731,7 @@ fn map_legend(fill: u32, name: &'static str) -> Div {
         .child(name)
 }
 
-fn view_header(left: String, right: Option<&str>) -> Div {
+fn view_header(left: impl IntoElement, right: Option<&'static str>) -> Div {
     let mut header = div()
         .flex()
         .flex_none()
@@ -3193,7 +4746,7 @@ fn view_header(left: String, right: Option<&str>) -> Div {
         .text_color(color(INK_DIM))
         .child(div().min_w_0().truncate().child(left));
     if let Some(right) = right {
-        header = header.child(div().flex_none().child(right.to_string()));
+        header = header.child(div().flex_none().child(right));
     }
     header
 }
@@ -3206,32 +4759,37 @@ fn map_placeholder(message: &'static str) -> Div {
         .child(message)
 }
 
-/// Map viewport geometry shared with the layout key. The constants stay the
-/// same across frames; only the details, issues panels and message bar change
-/// the result.
-fn map_geometry(
-    viewport_width: f32,
-    viewport_height: f32,
-    details_open: bool,
-    issues_open: bool,
-    has_message: bool,
-) -> (f32, f32) {
-    let details_width = if details_open { DETAILS_WIDTH } else { 0.0 };
-    let issues_height = if issues_open { ISSUES_HEIGHT } else { 0.0 };
-    let message_height = if has_message { MESSAGE_BAR_HEIGHT } else { 0.0 };
-    let width = (viewport_width - details_width - MAP_INSET * 2.0).max(120.0);
-    let height = (viewport_height
-        - (TOOLBAR_HEIGHT + SELECTION_HEIGHT + STATUS_BAR_HEIGHT)
-        - LIST_HEADER_HEIGHT
-        - MAP_INSET * 2.0
-        - issues_height
-        - message_height)
-        .max(80.0);
-    (width, height)
-}
-
 fn elapsed_label(text: &str) -> String {
     format!("Czas: {text}")
+}
+
+fn levels_text(levels: u8) -> String {
+    format!(
+        "{levels} {}",
+        if levels == 1 { "poziom" } else { "poziomy" }
+    )
+}
+
+/// "Udział: 12,3% z dopasowanych" for the details panel.
+fn share_caption(share: Share) -> String {
+    format!("Udział: {:.1}% z dopasowanych", share.fraction() * 100.0).replace('.', ",")
+}
+
+/// Selection-bar size and share line: "1,5 KiB  ·  12,5%".
+fn selection_info_text(size: SizeState, share: Option<Share>) -> String {
+    let mut info = String::new();
+    if let SizeState::Known(bytes) = size {
+        info.push_str(&format_bytes(u128::from(bytes)));
+    }
+    if let Some(share) = share {
+        let start = info.len();
+        let _ = write!(info, "  ·  {:.1}%", share.fraction() * 100.0);
+        if let Some(dot) = info[start..].find('.') {
+            let at = start + dot;
+            info.replace_range(at..=at, ",");
+        }
+    }
+    info
 }
 
 fn scan_button_label(has_result: bool, has_generation: bool, scanning: bool) -> &'static str {
@@ -3309,59 +4867,169 @@ mod tests {
     #[test]
     #[ignore = "requires a synthetic --scale directory in DISK_MAP_FIXTURE"]
     fn measure_dense_map() {
+        use crate::app::FilterField;
+        use crate::profile::current_memory;
+        use std::time::Instant;
+
+        fn median(mut samples: Vec<Duration>) -> Duration {
+            samples.sort();
+            samples[samples.len() / 2]
+        }
+
         let path = std::env::var("DISK_MAP_FIXTURE").unwrap();
         let mut model = AppModel::with_source(path, 4);
         assert!(model.start_scan());
         model.wait_for_scan();
         let files = model.status_view().files;
-        let base = crate::profile::current_memory().working_set_bytes;
         assert!(files >= 100_000);
-        for (levels, width, height) in [(2, 1920, 1080), (4, 1920, 1080), (4, 3840, 2160)] {
+        let start_mem = current_memory();
+        eprintln!(
+            "DENSE source files={files} ws={} peak_ws={} private={} peak_private={}",
+            start_mem.working_set_bytes,
+            start_mem.peak_working_set_bytes,
+            start_mem.private_bytes,
+            start_mem.peak_private_bytes
+        );
+
+        for (levels, width, height) in [
+            (2u8, 1920f32, 1080f32),
+            (4, 1920.0, 1080.0),
+            (4, 3840.0, 2160.0),
+        ] {
+            // Clearing an active filter rebuilds the view cache, so the first
+            // visible_rows call below starts with a cold visible-window cache.
+            model.clear_filter();
             model.set_map_levels(levels);
-            let mut timings = Vec::new();
-            for offset in (0..9).rev() {
-                let start = std::time::Instant::now();
+            let mem_base = current_memory();
+            let base_ws = mem_base.working_set_bytes;
+
+            // Unfiltered layout: distinct viewport widths bypass the app's
+            // recent-layout cache so every sample is a fresh build.
+            let mut layout_times = Vec::with_capacity(5);
+            for i in 0..5 {
+                let start = Instant::now();
                 let key = model
-                    .ensure_layout((width + offset % 2 + 1) as f32, height as f32, 1.)
+                    .ensure_layout(width + i as f32 + 0.5, height, 1.)
                     .unwrap();
-                std::hint::black_box(build_map_base(&model, model.layout().unwrap(), key, levels));
-                timings.push(start.elapsed());
+                std::hint::black_box((key, model.layout()));
+                layout_times.push(start.elapsed());
             }
-            timings.sort();
-            let start = std::time::Instant::now();
-            let key = model
-                .ensure_layout(width as f32, height as f32, 1.)
-                .unwrap();
+            let layout_median = median(layout_times);
+            let start = Instant::now();
+            model.ensure_layout(width, height, 1.).unwrap();
+            let layout_exact = start.elapsed();
             let snapshot = model.layout().unwrap();
             let tile_count = snapshot.tiles().len();
-            let map_base = Rc::new(build_map_base(&model, snapshot, key, levels));
-            let cache = MapCache::new(Rc::clone(&map_base), None);
-            let layout_time = start.elapsed();
+            let after_layout = current_memory().working_set_bytes;
 
-            eprintln!(
-                "median={:?} painted={} sizes={} ram_delta={} B",
-                timings[4],
-                map_base.paints.len(),
-                cache
-                    .labels
-                    .iter()
-                    .filter(|l| l.second_line.is_some() || l.text.contains(" · "))
-                    .count(),
-                crate::profile::current_memory().working_set_bytes as i128 - base as i128
-            );
+            // MapBase: selection-independent tile/label data for the snapshot.
+            let mut base_times = Vec::with_capacity(5);
+            let mut built_base = None;
+            for _ in 0..5 {
+                let start = Instant::now();
+                let built = build_map_base(&model, snapshot, false);
+                base_times.push(start.elapsed());
+                built_base = Some(built);
+            }
+            let map_base = Rc::new(built_base.unwrap());
+            let base_median = median(base_times);
+            let after_base = current_memory().working_set_bytes;
+
+            // Selection change: only MapCache is rebuilt over the shared MapBase.
+            let selected_node = map_base.paints.iter().find_map(|paint| match paint.id {
+                TileId::Node(id) => Some(id),
+                TileId::Other => None,
+            });
+            let mut clear_selection_times = Vec::with_capacity(10);
+            for _ in 0..10 {
+                let start = Instant::now();
+                let cache = MapCache::new(Rc::clone(&map_base), None);
+                std::hint::black_box(&cache);
+                clear_selection_times.push(start.elapsed());
+            }
+            let mut select_times = Vec::with_capacity(10);
+            for _ in 0..10 {
+                let start = Instant::now();
+                let cache = MapCache::new(Rc::clone(&map_base), selected_node);
+                std::hint::black_box(&cache);
+                select_times.push(start.elapsed());
+            }
+            let cache = MapCache::new(Rc::clone(&map_base), None);
+            let selected_cache = MapCache::new(Rc::clone(&map_base), selected_node);
+            let after_selection = current_memory().working_set_bytes;
             assert!(tile_count <= crate::layout::TILE_TARGET);
             assert!(cache.labels.len() <= MAX_MAP_LABELS);
-            let start = std::time::Instant::now();
-            for i in 0..10_000 {
-                std::hint::black_box(
-                    model.hit_test_tile((i * 37 % width) as f32, (i * 71 % height) as f32),
-                );
+            assert!(selected_cache.labels.len() <= MAX_MAP_LABELS);
+
+            // Hit-testing across the viewport, without changing the selection.
+            let start = Instant::now();
+            for i in 0..10_000usize {
+                std::hint::black_box(model.hit_test_tile(
+                    (i * 37 % width as usize) as f32,
+                    (i * 71 % height as usize) as f32,
+                ));
             }
+            let hit_10k = start.elapsed();
+
+            // List rows: first call populates the visible-window cache, the
+            // second call returns the cached Rc.
+            let row_count = model.row_count();
+            let row_range = 0..row_count.min(40);
+            let start = Instant::now();
+            let first_rows = model.visible_rows(row_range.clone());
+            let list_first = start.elapsed();
+            let start = Instant::now();
+            let cached_rows = model.visible_rows(row_range);
+            let list_cached = start.elapsed();
+            std::hint::black_box((&first_rows, &cached_rows));
+            let after_rows = current_memory().working_set_bytes;
+
+            // Active filter: set_filter_field rebuilds the filtered view, and
+            // the next ensure_layout builds a fresh filtered layout + MapBase.
+            // Scale fixtures name their top-level folders `d###`, so "d"
+            // matches the root children on every fixture size.
+            let start = Instant::now();
+            model.set_filter_field(FilterField::Name, "d");
+            let filter_apply = start.elapsed();
+            let after_filter = current_memory().working_set_bytes;
+            let start = Instant::now();
+            model.ensure_layout(width, height, 1.).unwrap();
+            let layout_filtered = start.elapsed();
+            let filtered_snapshot = model.layout().unwrap();
+            let filtered_tiles = filtered_snapshot.tiles().len();
+            let start = Instant::now();
+            let filtered_base = build_map_base(&model, filtered_snapshot, false);
+            let base_filtered = start.elapsed();
+            let filtered_paints = filtered_base.paints.len();
+            let filtered_labels = filtered_base.labels.len();
+            let filtered_rows = model.row_count();
+            assert!(filtered_rows > 0, "filter \"d\" should match scale dirs");
+            std::hint::black_box((filtered_tiles, filtered_paints, filtered_labels));
+            let after_filtered = current_memory().working_set_bytes;
+
             eprintln!(
-                "files={files} levels={levels} width={width} tiles={} labels={} layout_cache={layout_time:?} hit_10k={:?}",
-                tile_count,
+                "DENSE levels={levels} viewport={width}x{height} tiles={tile_count} paints={} labels={} selected_labels={} filtered(tiles={filtered_tiles} paints={filtered_paints} labels={filtered_labels} rows={filtered_rows})",
+                map_base.paints.len(),
                 cache.labels.len(),
-                start.elapsed()
+                selected_cache.labels.len(),
+            );
+            eprintln!(
+                "DENSE_TIMES levels={levels} viewport={width}x{height} layout_median={layout_median:?} layout_exact={layout_exact:?} map_base_median={base_median:?} select_none_median={:?} select_node_median={:?} hit_10k={hit_10k:?} visible_first={list_first:?} visible_cached={list_cached:?} rows={row_count} filter_apply={filter_apply:?} layout_filtered={layout_filtered:?} map_base_filtered={base_filtered:?}",
+                median(clear_selection_times),
+                median(select_times),
+            );
+            let end_mem = current_memory();
+            eprintln!(
+                "DENSE_MEM levels={levels} viewport={width}x{height} base_ws={base_ws} delta(layout={} map_base={} selection={} rows={} filter={} filtered={}) peak_ws={} private={} peak_private={}",
+                after_layout.saturating_sub(base_ws),
+                after_base.saturating_sub(base_ws),
+                after_selection.saturating_sub(base_ws),
+                after_rows.saturating_sub(base_ws),
+                after_filter.saturating_sub(base_ws),
+                after_filtered.saturating_sub(base_ws),
+                end_mem.peak_working_set_bytes,
+                end_mem.private_bytes,
+                end_mem.peak_private_bytes,
             );
         }
     }
@@ -3375,36 +5043,41 @@ mod tests {
     }
 
     #[test]
-    fn map_geometry_matches_fixed_chrome() {
+    fn columns_give_way_to_the_name() {
+        let all = Columns {
+            kind: true,
+            files: true,
+            share: true,
+            allocated: true,
+            modified: true,
+        };
+        assert_eq!(visible_columns(1200., all), all);
+        let some = visible_columns(500., all);
+        assert!(!some.modified && !some.files && some.allocated);
+        let none = visible_columns(200., all);
         assert_eq!(
-            map_geometry(1240.0, 800.0, false, false, false),
-            (1232.0, 666.0)
+            none,
+            Columns {
+                kind: false,
+                files: false,
+                share: false,
+                allocated: false,
+                modified: false,
+            }
         );
-        assert_eq!(
-            map_geometry(1240.0, 800.0, true, false, false),
-            (936.0, 666.0)
-        );
-        assert_eq!(
-            map_geometry(1240.0, 800.0, false, true, false),
-            (1232.0, 516.0)
-        );
-        assert_eq!(
-            map_geometry(1240.0, 800.0, true, true, false),
-            (936.0, 516.0)
-        );
-        assert_eq!(
-            map_geometry(900.0, 600.0, true, true, false),
-            (596.0, 316.0)
-        );
-        assert_eq!(map_geometry(100.0, 100.0, true, true, false), (120.0, 80.0));
-        assert_eq!(
-            map_geometry(1240.0, 800.0, false, false, true),
-            (1232.0, 640.0)
-        );
-        assert_eq!(
-            map_geometry(1240.0, 800.0, true, true, true),
-            (936.0, 490.0)
-        );
+    }
+
+    #[test]
+    fn spotlight_and_colours_are_stable() {
+        let pdf = Spotlight::Extension("PDF".into());
+        assert!(pdf.covers(1, extension_key("pdf")) && !pdf.covers(1, extension_key("png")));
+        assert!(!pdf.covers(1, 0));
+        assert!(Spotlight::Category(5).covers(5, 0));
+        assert_eq!(darken(0x010203, 0x050102), 0x000101);
+        for kind in [TileKind::Folder, TileKind::Video, TileKind::Other] {
+            assert_eq!(default_fill(kind), DEFAULT_FILLS[kind as usize]);
+        }
+        assert_eq!(with_files("1 B".into(), Some(1200)), "1 B · 1 200 pl.");
     }
 
     #[test]
@@ -3722,7 +5395,7 @@ mod tests {
         let tree = crate::tree::Tree::new();
         let selected = tree.root();
         let mut candidates = Vec::new();
-        for index in 0..200_u32 {
+        for index in 0..300_u32 {
             let width = 60.0 + index as f32;
             candidates.push(label_candidate(
                 TileId::Other,
@@ -3769,6 +5442,8 @@ mod tests {
         };
         let paints = vec![
             TilePaint {
+                extension: 0,
+                category: GROUP_FILL,
                 id: TileId::Other,
                 rect: rect(0.0, 100.0),
                 fill: color(FILL_OTHER),
@@ -3778,10 +5453,12 @@ mod tests {
                 paint_visible: true,
             },
             TilePaint {
+                extension: 0,
+                category: FOLDER_FILL,
                 id: TileId::Node(selected),
                 rect: rect(100.0, 80.0),
                 fill: color(FOLDER_FILL),
-                selected_fill: color(0x91622D),
+                selected_fill: color(0x765122),
                 border: color(LINE),
                 border_width: 1.0,
                 paint_visible: false,
@@ -3931,6 +5608,117 @@ mod tests {
             ("ZIP", Some(FILL_ARCHIVE))
         );
         assert_eq!(row_badge("unknown", false, None), ("Plik", None));
+    }
+
+    #[test]
+    fn field_caption_marks_only_focused_known_labels() {
+        assert_eq!(field_caption("Nazwa", false), "Nazwa");
+        assert_eq!(field_caption("Nazwa", true), "▸ Nazwa");
+        assert_eq!(field_caption("Źródło", true), "▸ Źródło");
+        assert_eq!(field_caption("Rozszerzenie", true), "▸ Rozszerzenie");
+        assert_eq!(field_caption("Rozmiar", true), "▸ Rozmiar");
+        assert_eq!(field_caption("Inne", true), "Inne");
+    }
+
+    #[test]
+    fn drive_button_caches_label_and_aria() {
+        let button = DriveButton::new("C:".to_string());
+        assert_eq!(button.label.as_str(), "C:");
+        assert_eq!(button.aria.as_str(), "Ustaw źródło na C:");
+        assert_eq!(button.name, "C:");
+    }
+
+    #[test]
+    fn toolbar_crumbs_match_compares_ids_and_labels() {
+        let crumb = |id, label: &str| Crumb {
+            id,
+            label: label.to_string(),
+        };
+        let view = |id, label: &str| CrumbButton {
+            id,
+            label: SharedString::new(label),
+            aria: SharedString::default(),
+        };
+        let tree = crate::tree::Tree::new();
+        let root = tree.root();
+        let cached = vec![view(root, "C:\\")];
+        assert!(toolbar_crumbs_match(&cached, &[crumb(root, "C:\\")]));
+        assert!(!toolbar_crumbs_match(&cached, &[crumb(root, "D:\\")]));
+        assert!(!toolbar_crumbs_match(&cached, &[]));
+    }
+
+    #[test]
+    fn selection_info_formats_size_and_share_with_commas() {
+        assert_eq!(selection_info_text(SizeState::Known(1536), None), "1,5 KiB");
+        let share = Share {
+            numerator: 1,
+            denominator: 8,
+        };
+        assert_eq!(
+            selection_info_text(SizeState::Known(1536), Some(share)),
+            "1,5 KiB  ·  12,5%"
+        );
+        assert_eq!(selection_info_text(SizeState::Unknown, None), "");
+        assert_eq!(
+            share_caption(Share {
+                numerator: 123,
+                denominator: 1000
+            }),
+            "Udział: 12,3% z dopasowanych"
+        );
+    }
+
+    #[test]
+    fn levels_text_keeps_singular_and_plural_forms() {
+        assert_eq!(levels_text(1), "1 poziom");
+        assert_eq!(levels_text(2), "2 poziomy");
+        assert_eq!(levels_text(12), "12 poziomy");
+    }
+
+    #[test]
+    fn status_texts_format_counts_and_labels() {
+        let view = Rc::new(StatusView {
+            phase_label: "Skanowanie".to_string(),
+            show_result_detail: false,
+            detail: "C:\\".to_string(),
+            files: 18_204,
+            directories: 1_002,
+            bytes_text: "1 B".to_string(),
+            can_cancel: true,
+            can_start: false,
+            has_result: false,
+            issues: 0,
+        });
+        let texts = StatusTexts::build(Rc::clone(&view));
+        assert_eq!(texts.phase_label.as_str(), "Skanowanie");
+        assert_eq!(texts.detail.as_str(), "C:\\");
+        assert_eq!(texts.files.as_str(), "18 204");
+        assert_eq!(texts.directories.as_str(), "1 002");
+    }
+
+    #[test]
+    fn row_aria_helpers_keep_selected_prefix() {
+        let tree = crate::tree::Tree::new();
+        let row = Row {
+            allocated: None,
+            modified: 0,
+            files: 0,
+            share: None,
+            id: tree.root(),
+            name: "folder".to_string(),
+            is_dir: true,
+            bytes: None,
+            size_text: "1,5 GiB".to_string(),
+            is_unresolved: false,
+            in_map: true,
+            extension: None,
+        };
+        let base = row_aria_for_row(&row, false);
+        assert_eq!(base, "Katalog folder 1,5 GiB");
+        assert_eq!(
+            row_aria_selected(&SharedString::from(base)).as_str(),
+            row_aria_for_row(&row, true)
+        );
     }
 
     #[test]
