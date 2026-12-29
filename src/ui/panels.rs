@@ -6,6 +6,8 @@ use crate::settings::{DETAILS_WIDTH, LIST_SHARE, Settings, TREE_WIDTH};
 /// Width of the grab area between two panes.
 pub(super) const DIVIDER: f32 = 5.;
 const CENTER_MIN: f32 = 360.;
+/// Room a report needs before the side panes may stay beside it.
+const REPORT_MIN: f32 = 640.;
 const LIST_MIN: f32 = 96.;
 const MAP_MIN: f32 = 150.;
 const TREE_ROW: f32 = 22.;
@@ -18,6 +20,8 @@ pub(super) struct Chrome {
     pub issues: bool,
     pub message: bool,
     pub report: bool,
+    /// Nothing was scanned yet, so only the start page is shown.
+    pub start: bool,
 }
 
 /// Pane sizes for one window size. Zero means that the pane is hidden.
@@ -35,23 +39,35 @@ pub(super) struct Frame {
 impl Frame {
     pub fn new(viewport: (f32, f32), chrome: Chrome, s: &Settings, view: ViewMode) -> Self {
         let on = |shown: bool, size: f32| if shown { size } else { 0. };
-        let top = TOOLBAR_HEIGHT
+        let top = on(!chrome.start, TOOLBAR_HEIGHT)
             + on(chrome.source, TOP_BAR_HEIGHT)
             + on(chrome.pins, PIN_BAR_HEIGHT)
             + on(chrome.filter, FILTER_BAR_HEIGHT);
         let bottom = STATUS_BAR_HEIGHT
-            + on(!chrome.report, SELECTION_HEIGHT)
+            + on(!chrome.report && !chrome.start, SELECTION_HEIGHT)
             + on(chrome.issues, ISSUES_HEIGHT)
             + on(chrome.message, MESSAGE_BAR_HEIGHT);
         let height = (viewport.1 - top - bottom).max(120.);
-        let mut tree = on(s.tree_open, s.tree_width.min(viewport.0 * 0.4));
-        let mut details = on(s.details_open, s.details_width.min(viewport.0 * 0.4));
+        let mut tree = on(
+            s.tree_open && !chrome.start,
+            s.tree_width.min(viewport.0 * 0.4),
+        );
+        let mut details = on(
+            s.details_open && !chrome.start,
+            s.details_width.min(viewport.0 * 0.4),
+        );
         let center = |tree: f32, details: f32| {
             viewport.0 - tree - on(tree > 0., DIVIDER) - details - on(details > 0., DIVIDER)
         };
+        // Tables of a report need more room than the list.
+        let least_center = if chrome.report {
+            REPORT_MIN
+        } else {
+            CENTER_MIN
+        };
         // A narrow window first shrinks and then hides the side panes.
         for (pane, least) in [(0, DETAILS_WIDTH.0), (1, TREE_WIDTH.0)] {
-            let missing = CENTER_MIN - center(tree, details);
+            let missing = least_center - center(tree, details);
             let size = if pane == 0 { &mut details } else { &mut tree };
             if missing > 0. && *size > 0. {
                 *size = if *size - missing >= least {
@@ -112,6 +128,7 @@ impl AppView {
                 issues: self.model.issues_open(),
                 message: self.model.message().is_some() || self.notice.is_some(),
                 report: self.report.is_some(),
+                start: self.model.scan_generation().is_none(),
             },
             &self.settings,
             self.model.view_mode(),
@@ -601,117 +618,6 @@ impl AppView {
         bar
     }
 
-    /// Drives, favourites and earlier scans, shown before the first scan.
-    pub(super) fn start_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .max_w(px(900.))
-            .child(pane_header("Dyski"));
-        for (i, d) in self.drives.iter().enumerate() {
-            let root = d.name.clone();
-            let mft_root = d.name.clone();
-            let mut row = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(12.))
-                .h(px(34.))
-                .px(px(8.))
-                .border_b_1()
-                .border_color(color(LINE))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(34.))
-                        .font_family(MONO)
-                        .text_size(px(13.))
-                        .child(d.label.clone()),
-                );
-            if let Some((total, free)) = d.usage {
-                let used = total - free;
-                let ratio = used as f32 / total as f32;
-                let tone = if ratio >= 0.9 { WARNING } else { LINK };
-                row = row
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(60.))
-                            .h(px(8.))
-                            .bg(color(LINE))
-                            .child(div().w(gpui::relative(ratio)).h_full().bg(color(tone))),
-                    )
-                    .child(number(format!("{:.0}%", ratio * 100.), 44.).text_color(color(tone)))
-                    .child(number(
-                        format!(
-                            "{} z {}",
-                            format_bytes(used.into()),
-                            format_bytes(total.into())
-                        ),
-                        170.,
-                    ))
-                    .child(number(format!("wolne {}", format_bytes(free.into())), 124.));
-            } else {
-                row = row.child(
-                    div()
-                        .flex_1()
-                        .text_color(color(INK_DIM))
-                        .child("Brak informacji o pojemności"),
-                );
-            }
-            row = row.child(action_button(
-                cx,
-                ("quick-scan", i),
-                "Skanuj",
-                format!("Skanuj {root}"),
-                ButtonState::new(ButtonKind::Outline),
-                move |model| {
-                    model.set_source_input(&root);
-                    model.start_scan();
-                },
-            ));
-            if self.elevated {
-                row = row.child(action_button(
-                    cx,
-                    ("quick-mft", i),
-                    "MFT",
-                    format!("Skanuj tablicę MFT dysku {mft_root}"),
-                    ButtonState::new(ButtonKind::Outline),
-                    move |model| {
-                        model.set_source_input(&mft_root);
-                        model.start_mft();
-                    },
-                ));
-            }
-            page = page.child(row);
-        }
-        if !self.settings.favorites.is_empty() {
-            page = page.child(pane_header("Ulubione").mt(px(16.)));
-            for (index, path) in self.settings.favorites.iter().enumerate() {
-                page = page.child(self.favorite(index, path, cx));
-            }
-        }
-        if !self.settings.history.is_empty() {
-            page = page
-                .child(pane_header("Ostatnie skany").mt(px(16.)))
-                .child(self.history_rows(8, cx));
-        }
-        div()
-            .id("start-page")
-            .flex()
-            .flex_col()
-            .items_center()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(12.))
-            .child(page)
-            .into_any_element()
-    }
-
     pub(super) fn history_rows(&self, limit: usize, cx: &mut Context<Self>) -> Div {
         let mut list = div().flex().flex_col();
         let count = self.settings.history.len();
@@ -881,6 +787,7 @@ mod tests {
             issues: true,
             message: true,
             report: false,
+            start: false,
         };
         let plain = Frame::new((1240., 800.), Chrome::default(), &s, ViewMode::Map);
         let busy = Frame::new((1240., 800.), all, &s, ViewMode::Map);
@@ -905,6 +812,12 @@ mod tests {
         let s = settings();
         let f = Frame::new((780., 600.), Chrome::default(), &s, ViewMode::Split);
         assert!(f.tree > 0. && f.center >= CENTER_MIN);
+        let report = Chrome {
+            report: true,
+            ..Chrome::default()
+        };
+        let f = Frame::new((1100., 700.), report, &s, ViewMode::Split);
+        assert!(f.tree > 0. && f.details == 0. && f.center >= REPORT_MIN);
         let f = Frame::new((420., 300.), Chrome::default(), &s, ViewMode::Split);
         assert_eq!((f.tree, f.details), (0., 0.));
         let f = Frame::new((50., 50.), Chrome::default(), &s, ViewMode::Split);

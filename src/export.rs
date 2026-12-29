@@ -70,13 +70,14 @@ fn escape(text: &str) -> String {
     out
 }
 
-struct Output {
+/// A file that appears under its name only when it is complete.
+pub(crate) struct Output {
     file: Option<BufWriter<File>>,
     part: PathBuf,
 }
 
 impl Output {
-    fn create(target: &Path) -> io::Result<Self> {
+    pub(crate) fn create(target: &Path) -> io::Result<Self> {
         let mut name = target.file_name().unwrap_or_default().to_os_string();
         name.push(format!(".{}.part", std::process::id()));
         let part = target.with_file_name(name);
@@ -90,9 +91,12 @@ impl Output {
         })
     }
     fn write(&mut self, text: &str) -> io::Result<()> {
-        self.file.as_mut().unwrap().write_all(text.as_bytes())
+        self.write_bytes(text.as_bytes())
     }
-    fn finish(mut self, target: &Path) -> io::Result<()> {
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.file.as_mut().unwrap().write_all(bytes)
+    }
+    pub(crate) fn finish(mut self, target: &Path) -> io::Result<()> {
         let file = self.file.take().unwrap().into_inner()?;
         file.sync_all()?;
         drop(file);

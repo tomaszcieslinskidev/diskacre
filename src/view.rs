@@ -530,6 +530,21 @@ pub(crate) struct Job<K, T> {
     cancel: Arc<AtomicBool>,
 }
 
+/// Reports the end of a build and wakes the window, also after a panic.
+struct Finish<T> {
+    sender: crossbeam_channel::Sender<Option<T>>,
+    sent: std::cell::Cell<bool>,
+}
+
+impl<T> Drop for Finish<T> {
+    fn drop(&mut self) {
+        if !self.sent.get() {
+            let _ = self.sender.try_send(None);
+        }
+        crate::wake::notify();
+    }
+}
+
 /// Progress of a [`Job`].
 pub(crate) enum Progress<T> {
     Running,
@@ -552,12 +567,17 @@ impl<K, T: Send + 'static> Job<K, T> {
             cancel: Arc::clone(&cancel),
             revision,
         };
-        // Without a thread the sender is dropped, which reads as `Lost`.
+        let finish = Finish {
+            sender,
+            sent: std::cell::Cell::new(false),
+        };
+        // Without a thread the closure is dropped, which reads as `Lost`.
         let _ = std::thread::Builder::new()
             .name("disk-view".into())
             .spawn(move || {
                 crate::windows::hurry_this_thread();
-                let _ = sender.send(run(&access));
+                let built = run(&access);
+                finish.sent.set(finish.sender.send(built).is_ok());
             });
         Self {
             key,

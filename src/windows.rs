@@ -170,6 +170,102 @@ pub fn show_properties(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Why Windows would not accept `name` as a file name, if so.
+#[cfg(feature = "gui")]
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port).is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    if name.trim().is_empty() {
+        Some("Nazwa nie może być pusta.")
+    } else if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        || name.contains(|c: char| (c as u32) < 32)
+    {
+        Some("Nazwa nie może zawierać znaków \\ / : * ? \" < > |")
+    } else if name.ends_with(['.', ' ']) {
+        Some("Nazwa nie może kończyć się kropką ani spacją.")
+    } else if name.encode_utf16().count() > 255 {
+        Some("Nazwa jest za długa.")
+    } else if device {
+        Some("Ta nazwa jest zarezerwowana przez Windows.")
+    } else {
+        None
+    }
+}
+
+/// Renames an entry in its folder and never replaces another one.
+#[cfg(feature = "gui")]
+pub fn rename(path: &Path, name: &str) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    if let Some(problem) = name_problem(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
+    }
+    let folder = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "to jest korzeń dysku"))?;
+    let from = wide_path(&crate::dedup::verbatim(path))?;
+    let to = wide_path(&crate::dedup::verbatim(&folder.join(name)))?;
+    // SAFETY: both strings are NUL-terminated and outlive the call. Without
+    // flags the call fails when the new name is taken.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Opens a console window in `folder`. The path is only its working
+/// directory, never a part of a command line.
+#[cfg(feature = "gui")]
+pub fn open_terminal(folder: &Path) -> io::Result<()> {
+    const NEW_CONSOLE: u32 = 0x10;
+    let system = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
+    std::process::Command::new(
+        Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    )
+    .arg("-NoLogo")
+    .current_dir(folder)
+    .creation_flags(NEW_CONSOLE)
+    .spawn()
+    .map(|_| ())
+}
+
+/// Whether `path` is a folder without a single file at any depth. Links and
+/// anything unreadable count as content.
+#[cfg(feature = "gui")]
+pub fn is_hollow(path: &Path) -> bool {
+    let mut open = vec![crate::dedup::verbatim(path)];
+    if !std::fs::symlink_metadata(&open[0]).is_ok_and(|m| m.file_type().is_dir()) {
+        return false;
+    }
+    while let Some(folder) = open.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                return false;
+            }
+            open.push(entry.path());
+        }
+    }
+    true
+}
+
 /// Double-NUL terminated list for the shell. Refuses drive roots and paths
 /// the shell cannot recycle, so nothing falls back to permanent deletion.
 #[cfg(feature = "gui")]
@@ -664,6 +760,36 @@ fn parse_entry(bytes: &[u8], offset: usize) -> io::Result<(Entry<'_>, Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn renaming_checks_the_name_and_never_replaces() {
+        for bad in [
+            "", " ", "a/b", "a\\b", "a:b", "a*", "kropka.", "spacja ", "con", "NUL.txt",
+            "Lpt1.log", "a\nb",
+        ] {
+            assert!(name_problem(bad).is_some(), "{bad:?}");
+        }
+        for good in ["a.txt", ".git", "zażółć", "console", "com10", "a..b", " a"] {
+            assert_eq!(name_problem(good), None, "{good:?}");
+        }
+        let dir = std::env::temp_dir().join(format!("disk-rename-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pełny/głęboki")).unwrap();
+        std::fs::create_dir_all(dir.join("pusty/też pusty")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("b.txt"), "b").unwrap();
+        std::fs::write(dir.join("pełny/głęboki/plik"), "").unwrap();
+        let taken = rename(&dir.join("a.txt"), "b.txt").unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"b");
+        assert!(rename(&dir.join("a.txt"), "..\\c.txt").is_err());
+        rename(&dir.join("a.txt"), "A.txt").unwrap();
+        rename(&dir.join("pusty"), "nowy").unwrap();
+        assert!(is_hollow(&dir.join("nowy")));
+        assert!(!is_hollow(&dir.join("pełny")));
+        assert!(!is_hollow(&dir.join("A.txt")) && !is_hollow(&dir.join("brak")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(feature = "gui")]
     #[test]

@@ -188,6 +188,16 @@ pub(crate) enum Message {
     Terminal(Terminal),
 }
 
+/// Stages of an MFT scan in milliseconds. The builder either waits for data
+/// from the disk or adds records to the tree.
+#[derive(Clone, Copy)]
+pub(crate) struct MftStages {
+    pub(crate) open: f64,
+    pub(crate) first: f64,
+    pub(crate) wait: f64,
+    pub(crate) build: f64,
+}
+
 /// Complete observable state of one scan generation.
 pub(crate) struct ScanData {
     pub(crate) generation: ScanId,
@@ -202,6 +212,8 @@ pub(crate) struct ScanData {
     pub(crate) terminal: Option<Terminal>,
     pub(crate) elapsed_ms: Option<f64>,
     pub(crate) apply_ms: f64,
+    /// Time the scanner waited for readers, such as the window, to let go.
+    pub(crate) blocked_ms: f64,
     pub(crate) finalize_ms: f64,
     pub(crate) finalize_count: u64,
     pub(crate) drain_ms: f64,
@@ -210,6 +222,12 @@ pub(crate) struct ScanData {
     pub(crate) started: Instant,
     pub(crate) mft: bool,
     pub(crate) mft_progress: u8,
+    /// Time of the scan when it was opened from a file.
+    pub(crate) saved: Option<u32>,
+    /// Windows is still preparing the volume for reading the MFT.
+    pub(crate) mft_opening: bool,
+    /// Where the time of a finished MFT scan went.
+    pub(crate) mft_stages: Option<MftStages>,
     pub(crate) fallback: Option<String>,
     pub(crate) ram: Option<crate::ram::Probe>,
 }
@@ -233,6 +251,7 @@ impl ScanData {
             terminal: None,
             elapsed_ms: None,
             apply_ms: 0.0,
+            blocked_ms: 0.0,
             finalize_ms: 0.0,
             finalize_count: 0,
             drain_ms: 0.0,
@@ -241,6 +260,9 @@ impl ScanData {
             started: Instant::now(),
             mft: false,
             mft_progress: 0,
+            saved: None,
+            mft_opening: false,
+            mft_stages: None,
             fallback: None,
             ram: None,
         }
@@ -362,6 +384,14 @@ impl ScanData {
         true
     }
 
+    /// Follows a rename made on the disk.
+    #[cfg(feature = "gui")]
+    pub(crate) fn rename_entry(&mut self, id: NodeId, name: &[u16]) -> bool {
+        let done = self.tree.rename(id, name);
+        self.revision += u64::from(done);
+        done
+    }
+
     /// Forgets entries that were removed from the disk.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub(crate) fn remove_entries(&mut self, ids: &[NodeId]) {
@@ -375,7 +405,7 @@ impl ScanData {
         self.issues.retain(|issue| tree.attached(issue.node));
     }
 
-    fn recount(&mut self) {
+    pub(crate) fn recount(&mut self) {
         let root = self.tree.root();
         let stats = self.tree.dir_stats(root).unwrap_or_default();
         self.files = stats.files;
@@ -622,6 +652,35 @@ impl ScanSession {
         })
     }
 
+    /// Reads a stored scan in the background instead of a disk.
+    #[cfg(feature = "gui")]
+    pub(crate) fn open_saved(path: PathBuf) -> Self {
+        Self::spawn(Tree::new(), move |data, cancelled| {
+            match crate::archive::load(&path, data, cancelled) {
+                Ok(header) => {
+                    {
+                        // Known before the result counts as finished.
+                        let mut data = write_data(data);
+                        data.mft = header.mft;
+                        data.saved = Some(header.when);
+                    }
+                    finish(data, TerminalStatus::Complete, None);
+                    let mut data = write_data(data);
+                    data.elapsed_ms = Some(header.elapsed_ms);
+                    data.revision += 1;
+                }
+                Err(_) if cancelled.load(Ordering::Relaxed) => {
+                    finish(data, TerminalStatus::Canceled, None);
+                }
+                Err(error) => finish(
+                    data,
+                    TerminalStatus::RootFailed,
+                    Some(format!("Nie udało się otworzyć skanu: {error}")),
+                ),
+            }
+        })
+    }
+
     fn spawn(tree: Tree, run: impl FnOnce(&SharedData, &AtomicBool) + Send + 'static) -> Self {
         let generation = ScanId::next();
         let data = Arc::new(RwLock::new(ScanData::with_tree(generation, tree)));
@@ -633,6 +692,7 @@ impl ScanSession {
             .spawn(move || {
                 crate::windows::hurry_this_thread();
                 run(&thread_data, &thread_cancelled);
+                crate::wake::notify();
             });
         if let Err(error) = &handle {
             finish(&data, TerminalStatus::RootFailed, Some(error.to_string()));
@@ -737,6 +797,7 @@ impl BranchRefresh {
                 _ => Err("Folder nie należy już do wyniku skanu.".to_owned()),
             };
             *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(outcome);
+            crate::wake::notify();
         };
         if thread::Builder::new()
             .name("disk-refresh".into())
@@ -791,13 +852,17 @@ fn next_finalize_interval(current: Duration, took: Duration) -> Duration {
 }
 
 fn finish(data: &SharedData, status: TerminalStatus, reason: Option<String>) {
-    let mut data = write_data(data);
-    let generation = data.generation;
-    let _ = data.accept(Message::Terminal(Terminal {
-        generation,
-        status,
-        reason,
-    }));
+    {
+        let mut data = write_data(data);
+        let generation = data.generation;
+        let _ = data.accept(Message::Terminal(Terminal {
+            generation,
+            status,
+            reason,
+        }));
+    }
+    // The scan thread still has to stop its workers. The result is complete.
+    crate::wake::notify();
 }
 
 /// Links posted groups while the workers run and keeps the totals fresh.
@@ -818,6 +883,14 @@ impl<'a> Linker<'a> {
         }
     }
 
+    /// Takes the data for writing and counts how long readers held it back.
+    fn write(&self) -> std::sync::RwLockWriteGuard<'a, ScanData> {
+        let asked = Instant::now();
+        let mut data = write_data(self.data);
+        data.blocked_ms += asked.elapsed().as_secs_f64() * 1000.0;
+        data
+    }
+
     fn run(&mut self, done: &Done) {
         while !done.wait(SESSION_POLL) {
             self.link();
@@ -835,12 +908,12 @@ impl<'a> Linker<'a> {
         while batch.groups.len() > APPLY_CHUNK {
             let rest = batch.groups.split_off(APPLY_CHUNK);
             let groups = std::mem::replace(&mut batch.groups, rest);
-            write_data(self.data).apply(Batch {
+            self.write().apply(Batch {
                 groups,
                 ..Batch::default()
             });
         }
-        let mut data = write_data(self.data);
+        let mut data = self.write();
         data.apply(batch);
         if self.last_finalize.elapsed() >= self.interval {
             let started = Instant::now();
@@ -978,8 +1051,26 @@ fn try_mft(root: &std::path::Path, shared: &SharedData, cancelled: &AtomicBool) 
         return false;
     }
     let stop = || cancelled.load(Ordering::Relaxed);
-    let result = crate::mft::scan_live(drive, &stop, shared);
+    {
+        // The status text depends on this, so it counts as a change.
+        let mut data = write_data(shared);
+        data.mft_opening = true;
+        data.revision += 1;
+    }
+    let (result, stages) = match crate::mft::scan_live(drive, &stop, shared) {
+        Ok((stats, timings)) => (Ok(stats), Some(timings)),
+        Err(error) => (Err(error), None),
+    };
     let mut data = write_data(shared);
+    data.mft_opening = false;
+    data.revision += 1;
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    data.mft_stages = stages.map(|t| MftStages {
+        open: ms(t.open),
+        first: ms(t.first),
+        wait: ms(t.wait),
+        build: ms(t.build),
+    });
     // Fallback is safe only before publishing any IDs for this generation.
     if let Err(err) = &result
         && !data.mft
@@ -1560,25 +1651,24 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let inspect = |id| crate::metadata::inspect(&data, root, id, &cancel).unwrap();
         let folder = inspect(sub);
-        assert_eq!(folder.summary, "Pliki 2 · foldery 0");
-        assert!(folder.lines.iter().any(|s| s == "Puste pliki 1"));
+        use crate::metadata::Fact;
+        assert_eq!(folder.summary, "2 plików, 0 folderów");
+        assert_eq!(folder.fact(Fact::EmptyFiles), Some("1"));
         let info = inspect(file);
-        for prefix in [
-            "Zapis ",
-            "Przydzielono ",
-            "ID ",
-            "Dowiązania twarde 2",
-            "Utworzono ",
-            "Dostęp ",
-            "Zmiana ",
+        assert_eq!(info.fact(Fact::HardLinks), Some("2"));
+        for fact in [
+            Fact::Allocated,
+            Fact::FileId,
+            Fact::Created,
+            Fact::Modified,
+            Fact::Accessed,
+            Fact::Changed,
+            Fact::Attributes,
         ] {
-            assert!(
-                info.lines.iter().any(|line| line.starts_with(prefix)),
-                "{prefix}"
-            );
+            assert!(info.fact(fact).is_some(), "{fact:?}");
         }
         fs::remove_file(root.join("sub/a.bin")).unwrap();
-        assert_eq!(inspect(file).summary, "Metadane niedostępne");
+        assert!(inspect(file).unavailable);
         cancel.store(true, Ordering::Relaxed);
         assert!(crate::metadata::inspect(&data, root, sub, &cancel).is_none());
     }

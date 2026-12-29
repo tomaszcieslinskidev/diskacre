@@ -2891,6 +2891,10 @@ impl Parsed {
 
 #[derive(Default)]
 pub(crate) struct Timings {
+    /// Opening the volume and reading the description of the MFT.
+    pub open: Duration,
+    /// From the start of reading until the first records arrived.
+    pub first: Duration,
     pub workers: usize,
     pub read: Duration,
     pub parse: Duration,
@@ -3145,6 +3149,7 @@ fn pipeline_with_workers<V: VolumeIo, W: VolumeIo>(
         std::mem::swap(&mut builder.tree, &mut data.tree);
     }
     let mut published = None::<Instant>;
+    let began = Instant::now();
 
     std::thread::scope(|scope| -> io::Result<()> {
         let mut lanes = Vec::new();
@@ -3204,6 +3209,9 @@ fn pipeline_with_workers<V: VolumeIo, W: VolumeIo>(
                     .recv()
                     .map_err(|_| io::Error::other("MFT worker disconnected"))??;
                 timings.wait += start.elapsed();
+                if timings.first.is_zero() {
+                    timings.first = began.elapsed();
+                }
                 timings.read += batch.read;
                 timings.parse += batch.parse;
                 Ok(batch)
@@ -3261,6 +3269,7 @@ fn pipeline_with_workers<V: VolumeIo, W: VolumeIo>(
             let start = Instant::now();
             if let Some(shared) = live {
                 let mut data = shared.write().unwrap_or_else(|e| e.into_inner());
+                data.blocked_ms += start.elapsed().as_secs_f64() * 1000.0;
                 std::mem::swap(&mut builder.tree, &mut data.tree);
                 builder.apply_batch(first, &mut batch);
                 std::mem::swap(&mut builder.tree, &mut data.tree);
@@ -3487,12 +3496,14 @@ pub(crate) fn scan_live(
     drive: DriveLetter,
     cancelled: &dyn Fn() -> bool,
     data: &crate::scan::SharedData,
-) -> Result<BuildStats, MftError> {
+) -> Result<(BuildStats, Timings), MftError> {
+    let start = Instant::now();
     let handle = open_volume(drive, false)?;
     let geometry = query_geometry(&handle)?;
     let mut stream = MftStream::open(NtfsVolume::new(handle, geometry.bytes_per_sector), geometry)?;
+    let open = start.elapsed();
     port_pipeline(&mut stream, drive, cancelled, 4, Some(data))
-        .map(|(_, stats, _)| stats)
+        .map(|(_, stats, timings)| (stats, Timings { open, ..timings }))
         .map_err(|e| MftError::Io(format!("MFT: {e}")))
 }
 

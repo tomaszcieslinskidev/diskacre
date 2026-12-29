@@ -22,6 +22,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn ticked(&self) -> Vec<NodeId> {
+        self.picked.iter().copied().collect()
+    }
+
     pub(super) fn new(min: u64) -> Self {
         Self {
             min,
@@ -219,25 +223,32 @@ impl AppView {
         }
     }
 
-    pub(super) fn render_dupes(&self, state: &State, cx: &mut Context<Self>) -> AnyElement {
-        let mut bar = div()
-            .flex()
-            .flex_wrap()
-            .flex_none()
-            .items_center()
-            .gap(px(3.))
-            .p(px(4.))
-            .bg(color(SURFACE))
-            .child(
-                button("dupes-back", "← Analiza", false).on_click(cx.listener(|v, _, _, cx| {
-                    v.report = None;
-                    v.toggle_report(cx);
-                })),
+    pub(super) fn render_dupes(
+        &self,
+        state: &State,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut actions = Vec::new();
+        if state.outcome.is_some() {
+            actions.push(
+                chip("dupes-csv", "Kopiuj CSV", false)
+                    .on_click(cx.listener(|v, _, _, cx| v.copy_dupes(cx)))
+                    .into_any_element(),
             );
+        }
+        let head = table::Head {
+            title: "Duplikaty".into(),
+            note: "Pliki o identycznej treści, porównane skrótem SHA-256 całej zawartości".into(),
+            back: false,
+            nav: true,
+            actions,
+        };
+        let mut sizes = div().flex().flex_none().flex_wrap().gap(px(4.));
         for (i, (value, label)) in MIN_SIZES.into_iter().enumerate() {
             let min = state.min;
-            bar = bar.child(
-                button(("dupes-min", i), label, min == value).on_click(cx.listener(
+            sizes = sizes.child(
+                chip(("dupes-min", i), label, min == value).on_click(cx.listener(
                     move |v, _, _, cx| {
                         if min != value {
                             v.find_identical(value, cx);
@@ -246,37 +257,22 @@ impl AppView {
                 )),
             );
         }
-        bar = bar.child(div().flex_1());
-        if state.outcome.is_some() {
-            bar = bar
-                .child(
-                    button("dupes-pick", "Zaznacz nadmiarowe", false)
-                        .tooltip(super::super::panels::tip(
-                            "Zaznacza wszystkie kopie oprócz najstarszego pliku w grupie",
-                        ))
-                        .on_click(cx.listener(|v, _, _, cx| v.pick_redundant(cx))),
-                )
-                .child(
-                    button("dupes-csv", "Kopiuj CSV", false)
-                        .on_click(cx.listener(|v, _, _, cx| v.copy_dupes(cx))),
-                );
-        }
-        bar = bar.child(
-            button("dupes-close", "Zamknij  Esc", false).on_click(cx.listener(|v, _, _, cx| {
-                v.report = None;
-                cx.notify();
-            })),
-        );
-        let panel = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .bg(color(CANVAS))
-            .child(bar);
+        let bar = |left: Div| {
+            div()
+                .flex()
+                .flex_none()
+                .items_end()
+                .justify_between()
+                .gap(px(12.))
+                .px(px(12.))
+                .pb(px(10.))
+                .child(left.flex_1().min_w_0())
+                .child(sizes)
+                .into_any_element()
+        };
         let Some(outcome) = &state.outcome else {
             let (stage, done, total) = state.progress.read();
+            let ratio = done as f64 / total.max(1) as f64;
             let (text, ratio) = match stage {
                 0 => ("Szukanie plików o równych rozmiarach…".to_owned(), 0.),
                 1 => (
@@ -285,7 +281,7 @@ impl AppView {
                         format_count(done),
                         format_count(total)
                     ),
-                    done as f64 / total.max(1) as f64,
+                    ratio,
                 ),
                 _ => (
                     format!(
@@ -293,95 +289,88 @@ impl AppView {
                         format_bytes(done.into()),
                         format_bytes(total.into())
                     ),
-                    done as f64 / total.max(1) as f64,
+                    ratio,
                 ),
             };
-            return panel
+            let progress = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .p(px(24.))
+                .child(div().text_color(color(INK_SOFT)).child(text))
+                .child(kit::meter(ratio.min(1.) as f32, 6., LINK).w(px(420.)))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .p(px(16.))
-                        .max_w(px(560.))
-                        .child(div().text_color(color(INK_SOFT)).child(text))
-                        .child(
-                            div().h(px(4.)).w_full().bg(color(LINE)).child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(ratio.min(1.) as f32))
-                                    .bg(color(LINK)),
-                            ),
-                        ),
-                )
-                .into_any_element();
+                        .text_size(px(12.5))
+                        .text_color(color(INK_DIM))
+                        .child("Esc anuluje"),
+                );
+            let content = vec![bar(div()), progress.into_any_element()];
+            return self.report_frame(width, head, content, cx);
         };
-        let mut summary = format!(
-            "{} grup   ·   do odzyskania {}   ·   porównano {} plików, odczytano {}",
-            format_count(outcome.groups.len() as u64),
-            format_bytes(outcome.wasted),
-            format_count(outcome.candidates),
-            format_bytes(outcome.hashed_bytes.into()),
-        );
+        let mut figures = div()
+            .flex()
+            .flex_wrap()
+            .gap_x(px(26.))
+            .gap_y(px(6.))
+            .child(figure(
+                "Do odzyskania",
+                format_bytes(outcome.wasted),
+                if outcome.wasted > 0 { WARNING } else { INK },
+            ))
+            .child(figure(
+                "Grupy",
+                format_count(outcome.groups.len() as u64),
+                INK,
+            ))
+            .child(figure("Porównane", format_count(outcome.candidates), INK))
+            .child(figure(
+                "Odczytano",
+                format_bytes(outcome.hashed_bytes.into()),
+                INK,
+            ));
         if outcome.skipped > 0 {
-            let _ = write!(
-                summary,
-                "   ·   pominięto {} (blokada, zmiana lub chmura)",
-                format_count(outcome.skipped)
-            );
+            figures = figures.child(figure("Pominięte", format_count(outcome.skipped), WARNING));
         }
+        let mut content = vec![bar(figures)];
+        let mut limits = Vec::new();
         if outcome.partial {
-            summary.push_str("   ·   skan niepełny");
+            limits.push("Skan nie objął wszystkich plików.".to_owned());
+        }
+        if outcome.skipped > 0 {
+            limits
+                .push("Pominięto pliki zablokowane, zmienione lub trzymane w chmurze.".to_owned());
         }
         if outcome.truncated {
-            summary.push_str("   ·   ograniczono do 2 mln największych plików");
+            limits.push("Porównano 2 mln największych plików.".to_owned());
         }
         if outcome.groups.len() > SHOWN {
-            let _ = write!(summary, "   ·   lista pokazuje {SHOWN} pierwszych grup");
+            limits.push(format!("Lista pokazuje {SHOWN} pierwszych grup."));
         }
-        let mut panel = panel.child(
-            div()
-                .flex_none()
-                .px(px(10.))
-                .py(px(5.))
-                .truncate()
-                .text_color(color(INK_SOFT))
-                .child(summary),
-        );
-        if !state.picked.is_empty() {
-            panel = panel.child(
+        if !limits.is_empty() {
+            content.push(
                 div()
-                    .flex()
                     .flex_none()
-                    .items_center()
-                    .gap(px(5.))
-                    .px(px(10.))
-                    .py(px(3.))
-                    .bg(color(ROW_ACTIVE))
-                    .child(div().flex_1().child(format!(
-                        "Zaznaczono {}   ·   {}",
-                        format_count(state.picked.len() as u64),
-                        format_bytes(state.picked_bytes)
-                    )))
-                    .child(
-                        button("dupes-recycle", "Przenieś do Kosza…", false)
-                            .on_click(cx.listener(|v, _, _, cx| v.recycle_dupes(cx))),
-                    )
-                    .child(
-                        button("dupes-none", "Odznacz", false)
-                            .on_click(cx.listener(|v, _, _, cx| v.clear_dupes(cx))),
-                    ),
+                    .px(px(12.))
+                    .pb(px(8.))
+                    .text_size(px(12.5))
+                    .text_color(color(WARNING))
+                    .child(limits.join(" "))
+                    .into_any_element(),
             );
         }
         if state.lines.is_empty() {
-            return panel
-                .child(
-                    div()
-                        .p(px(16.))
-                        .text_color(color(INK_MUTED))
-                        .child("Brak plików o identycznej zawartości."),
+            content.push(
+                empty(
+                    "Brak duplikatów",
+                    "Żadne dwa pliki od wybranego rozmiaru nie mają tej samej zawartości.",
                 )
-                .into_any_element();
+                .into_any_element(),
+            );
+            return self.report_frame(width, head, content, cx);
         }
         let list = uniform_list(
             "dupes",
@@ -391,7 +380,57 @@ impl AppView {
         .flex_1()
         .min_h_0()
         .w_full();
-        panel.child(list).into_any_element()
+        content.push(list.into_any_element());
+        let picked = state.picked.len();
+        let mut bottom = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(40.))
+            .px(px(12.))
+            .bg(color(PANEL))
+            .border_t_1()
+            .border_color(color(LINE));
+        if picked == 0 {
+            bottom = bottom
+                .child(
+                    chip("dupes-pick", "Zaznacz nadmiarowe", false)
+                        .on_click(cx.listener(|v, _, _, cx| v.pick_redundant(cx))),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(color(INK_DIM))
+                        .child("Zostawia najstarszy plik z każdej grupy"),
+                );
+        } else {
+            bottom = bottom
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!(
+                            "Zaznaczono {}, {}",
+                            format_count(picked as u64),
+                            format_bytes(state.picked_bytes)
+                        )),
+                )
+                .child(
+                    chip("dupes-none", "Odznacz", false)
+                        .on_click(cx.listener(|v, _, _, cx| v.clear_dupes(cx))),
+                )
+                .child(
+                    chip("dupes-recycle", "Przenieś do Kosza…", true)
+                        .on_click(cx.listener(|v, _, _, cx| v.recycle_dupes(cx))),
+                );
+        }
+        content.push(bottom.into_any_element());
+        self.report_frame(width, head, content, cx)
     }
 
     fn dupe_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -411,9 +450,9 @@ impl AppView {
                 .flex()
                 .items_center()
                 .w_full()
-                .h(px(LIST_ROW_HEIGHT))
-                .px(px(10.))
-                .gap(px(8.));
+                .h(px(table::ROW))
+                .px(px(12.))
+                .gap(px(10.));
             rows.push(match line {
                 Line::Group(g) => {
                     let group = &outcome.groups[g];
@@ -475,18 +514,7 @@ impl AppView {
                     base.bg(color(if picked { ROW_ACTIVE } else { CANVAS }))
                         .cursor_pointer()
                         .hover(|el| el.bg(color(HOVER)))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .size(px(14.))
-                                .border_1()
-                                .border_color(color(LINE_STRONG))
-                                .text_size(px(11.))
-                                .child(if picked { "✓" } else { "" }),
-                        )
+                        .child(table::tick(picked))
                         .child(
                             div()
                                 .flex_1()
@@ -510,9 +538,11 @@ impl AppView {
                         ))
                         .on_click(cx.listener(move |v, event: &ClickEvent, _, cx| {
                             if event.click_count() >= 2 {
-                                v.report = None;
-                                v.show_entry(id);
-                            } else if let Some(state) = v.dupes() {
+                                v.go_to_entry(id, cx);
+                                return;
+                            }
+                            v.model.select_node(id);
+                            if let Some(state) = v.dupes() {
                                 if !state.picked.remove(&id) {
                                     state.picked.insert(id);
                                 }
@@ -535,11 +565,11 @@ impl AppView {
 }
 
 pub(super) const MIN_SIZES: [(u64, &str); 5] = [
-    (1, "Od 1 B"),
-    (64 << 10, "≥ 64 KiB"),
-    (1 << 20, "≥ 1 MiB"),
-    (100 << 20, "≥ 100 MiB"),
-    (1 << 30, "≥ 1 GiB"),
+    (1, "Wszystkie"),
+    (64 << 10, "Od 64 KiB"),
+    (1 << 20, "Od 1 MiB"),
+    (100 << 20, "Od 100 MiB"),
+    (1 << 30, "Od 1 GiB"),
 ];
 
 #[cfg(test)]

@@ -30,7 +30,13 @@ pub(super) enum Command {
     Properties,
     CopyPath,
     CopyName,
+    CopySizes,
+    Rename,
+    Terminal,
     Refresh,
+    /// The open folder, whatever is selected in it.
+    RefreshFolder,
+    FavoriteFolder,
     Rescan,
     Favorite,
     Recycle,
@@ -41,7 +47,15 @@ pub(super) enum Command {
     ApplyFilter(usize),
     DropFilter(usize),
     SaveFilter,
+    Age(i32),
     Export(Format),
+    ExportMap,
+    PickFolder,
+    SaveScan,
+    OpenScan,
+    WindowsCleanup,
+    WindowsApps,
+    Report(super::reports::Place),
     Settings,
     Diagnostics,
     History,
@@ -95,6 +109,7 @@ const MENU_ROW: f32 = 24.;
 
 pub(super) enum Dialog {
     Recycle(Removal),
+    Rename(Renaming),
     Settings,
     Diagnostics,
     History,
@@ -104,12 +119,24 @@ pub(super) enum Dialog {
 pub(super) struct Removal {
     ids: Vec<NodeId>,
     paths: Vec<PathBuf>,
+    /// Folders shown as empty, which are checked again before they go.
+    hollow: Vec<bool>,
     bytes: u128,
     files: u64,
     warning: Option<String>,
 }
 
+/// An entry that gets a new name.
+pub(super) struct Renaming {
+    id: NodeId,
+    path: PathBuf,
+    pub name: String,
+    error: Option<String>,
+}
+
 pub(super) struct ExportJob {
+    /// Shown while the work runs.
+    what: &'static str,
     done: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
 }
@@ -125,8 +152,9 @@ const SWATCHES: [u32; 12] = [
     0x7A6A2C, 0x2F6F8F, 0x5F4B7A,
 ];
 
-const SHORTCUTS: [(&str, &str); 25] = [
+const SHORTCUTS: [(&str, &str); 29] = [
     ("Ctrl+1 / 2 / 3", "Lista, widok łączony, mapa"),
+    ("Ctrl+4", "Typy plików"),
     ("Ctrl+B", "Panel drzewa"),
     ("Ctrl+P", "Panel szczegółów"),
     ("Enter", "Otwórz folder lub plik"),
@@ -137,9 +165,12 @@ const SHORTCUTS: [(&str, &str); 25] = [
     ("Ctrl + klik, Shift + klik", "Zaznacz wiele pozycji"),
     ("Ctrl+A", "Zaznacz wszystko na liście"),
     ("Ctrl+C", "Kopiuj ścieżki"),
+    ("F2", "Zmień nazwę"),
     ("Delete", "Przenieś do Kosza po potwierdzeniu"),
     ("Alt+Enter", "Właściwości systemowe"),
     ("Ctrl+E", "Pokaż w Eksploratorze"),
+    ("Ctrl+O", "Wybierz folder do skanowania"),
+    ("Ctrl+S", "Zapisz skan do pliku"),
     ("F5", "Odśwież bieżący folder"),
     ("Ctrl+F5", "Skanuj wszystko ponownie"),
     ("Ctrl+F", "Filtry"),
@@ -175,7 +206,6 @@ pub(super) fn switch(settings: &mut Settings, toggle: Toggle) -> Option<&mut boo
     })
 }
 
-/// Reason to refuse removing `path`, whatever the user confirmed.
 /// Folders the system cannot start or be serviced without, with their content.
 const SEALED: [&str; 7] = [
     "system32",
@@ -187,8 +217,23 @@ const SEALED: [&str; 7] = [
     "assembly",
 ];
 
+/// Whether to refuse changing `path`, whatever the user confirmed. Drives made
+/// with SUBST and links lead to the same folders under other names, so the real
+/// place counts as well.
 fn protected(path: &Path, vital: &[PathBuf]) -> bool {
-    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    let real = path
+        .parent()
+        .zip(path.file_name())
+        .and_then(|(folder, name)| Some(std::fs::canonicalize(folder).ok()?.join(name)));
+    protected_name(path, vital) || real.is_some_and(|path| protected_name(&path, vital))
+}
+
+fn protected_name(path: &Path, vital: &[PathBuf]) -> bool {
+    let lower = |p: &Path| {
+        let text = p.to_string_lossy().to_lowercase();
+        text.strip_prefix(r"\\?\")
+            .map_or(text.clone(), str::to_owned)
+    };
     let own = PathBuf::from(lower(path));
     let sealed = std::env::var_os("SystemRoot").is_some_and(|root| {
         let root = PathBuf::from(lower(Path::new(&root)));
@@ -276,7 +321,11 @@ impl AppView {
                 "",
                 Command::CopyName,
             ),
+            item("Kopiuj z rozmiarami", "", Command::CopySizes),
         ];
+        if !many {
+            items.push(item("Otwórz terminal tutaj", "", Command::Terminal).divided());
+        }
         if dir && !many {
             let favorite = self
                 .model
@@ -308,9 +357,13 @@ impl AppView {
             ));
         }
         items.push(
-            item("Przenieś do Kosza…", "Delete", Command::Recycle)
-                .enabled(idle && !root && self.model.refreshing().is_none())
+            item("Zmień nazwę…", "F2", Command::Rename)
+                .enabled(!many && idle && !root && self.model.refreshing().is_none())
                 .divided(),
+        );
+        items.push(
+            item("Przenieś do Kosza…", "Delete", Command::Recycle)
+                .enabled(idle && !root && self.model.refreshing().is_none()),
         );
         items.push(item("Właściwości", "Alt+Enter", Command::Properties).enabled(!many));
         self.targets = ids;
@@ -335,6 +388,22 @@ impl AppView {
             .iter()
             .map(|&(t, label)| item(label, "", Command::Toggle(t)).checked(self.is_on(t)))
             .collect()
+    }
+
+    pub(super) fn open_places(
+        &mut self,
+        at: gpui::Point<Pixels>,
+        entries: Vec<(&'static str, super::reports::Place, bool, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        let items = entries
+            .into_iter()
+            .map(|(label, place, on, divided)| {
+                let entry = item(label, "", Command::Report(place)).checked(on);
+                if divided { entry.divided() } else { entry }
+            })
+            .collect();
+        self.open_menu(at, items, cx);
     }
 
     pub(super) fn open_column_menu(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
@@ -364,19 +433,55 @@ impl AppView {
         self.open_menu(at, items, cx);
     }
 
+    pub(super) fn open_age_menu(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let now = self.model.filter_draft().age;
+        let items = crate::settings::AGES
+            .into_iter()
+            .enumerate()
+            .map(|(i, (days, label))| {
+                let entry = item(label, "", Command::Age(days)).checked(days == now);
+                if i == 1 || i == 5 {
+                    entry.divided()
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        self.open_menu(at, items, cx);
+    }
+
     pub(super) fn open_main_menu(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
         let ready = !self.model.is_scanning() && self.model.folder().is_some();
         let export = ready && self.export.is_none();
         let recording = self.model.ram.is_some();
+        // The common root of all drives has no path of its own.
+        let virtual_root = self
+            .model
+            .folder()
+            .is_none_or(|id| self.model.path_of(id).is_none());
         let mut items = vec![
-            item("Eksport listy do CSV…", "", Command::Export(Format::Csv)).enabled(export),
+            item("Wybierz folder…", "Ctrl+O", Command::PickFolder)
+                .enabled(!self.model.is_scanning()),
+            item("Otwórz zapisany skan…", "", Command::OpenScan).enabled(!self.model.is_scanning()),
+            item("Zapisz skan…", "Ctrl+S", Command::SaveScan).enabled(export),
+            item("Eksport listy do CSV…", "", Command::Export(Format::Csv))
+                .enabled(export)
+                .divided(),
             item("Eksport listy do JSON…", "", Command::Export(Format::Json)).enabled(export),
             item("Raport folderu w HTML…", "", Command::Export(Format::Html)).enabled(export),
-            item("Skanuj wszystko ponownie", "Ctrl+F5", Command::Rescan)
-                .enabled(ready)
+            item("Mapa jako obraz SVG…", "", Command::ExportMap)
+                .enabled(export && self.report.is_none() && self.map_cache.is_some()),
+            item("Odśwież bieżący folder", "F5", Command::RefreshFolder)
+                .enabled(ready && self.model.refreshing().is_none())
                 .divided(),
+            item("Skanuj wszystko ponownie", "Ctrl+F5", Command::Rescan).enabled(ready),
+            item("Ulubiony folder", "Ctrl+D", Command::FavoriteFolder)
+                .enabled(ready && !virtual_root)
+                .checked(self.settings.is_favorite(&self.model.path_text())),
             item("Historia skanów", "", Command::History)
                 .enabled(!self.settings.history.is_empty()),
+            item("Czyszczenie dysku w Windows", "", Command::WindowsCleanup).divided(),
+            item("Zainstalowane aplikacje", "", Command::WindowsApps),
             item("Ustawienia", "", Command::Settings).divided(),
             item("Diagnostyka", "", Command::Diagnostics),
             item("Dziennik pamięci", "", Command::RamLog).checked(recording),
@@ -385,7 +490,8 @@ impl AppView {
             items.push(item("Pokaż plik dziennika", "", Command::RamFile));
         }
         items.push(item("Skróty klawiaturowe", "F1", Command::Shortcuts).divided());
-        self.open_menu(at, items, cx);
+        // Below the button, so the toolbar stays readable.
+        self.open_menu(at + gpui::point(px(0.), px(16.)), items, cx);
     }
 
     pub(super) fn is_on(&self, toggle: Toggle) -> bool {
@@ -411,7 +517,8 @@ impl AppView {
         let targets = self.command_targets();
         let first = targets.first().copied();
         let folder = self.model.folder();
-        let target = first.or(folder);
+        // A skipped place is shown in the details without being chosen.
+        let target = first.or(self.model.issue_node()).or(folder);
         match command {
             Command::Open => {
                 if let Some(id) = first {
@@ -432,7 +539,19 @@ impl AppView {
             Command::Properties => {
                 self.shell(target, "właściwości", crate::windows::show_properties)
             }
-            Command::CopyPath | Command::CopyName => {
+            Command::Terminal => {
+                let folder = target.map(|id| match self.model.node_is_dir(id) {
+                    Some(true) => id,
+                    _ => self.model.parent_of(id).unwrap_or(id),
+                });
+                self.shell(folder, "terminala", crate::windows::open_terminal);
+            }
+            Command::Rename => {
+                if let [id] = targets[..] {
+                    self.ask_rename(id);
+                }
+            }
+            Command::CopyPath | Command::CopyName | Command::CopySizes => {
                 let ids = if targets.is_empty() {
                     target.into_iter().collect()
                 } else {
@@ -442,10 +561,14 @@ impl AppView {
                     .iter()
                     .filter_map(|&id| {
                         if command == Command::CopyName {
-                            self.model.node_name(id)
-                        } else {
-                            self.model.path_of(id).map(|p| p.display().to_string())
+                            return self.model.node_name(id);
                         }
+                        let path = self.model.path_of(id)?.display().to_string();
+                        Some(if command == Command::CopySizes {
+                            format!("{path}\t{}", self.model.node_size_text(id))
+                        } else {
+                            path
+                        })
                     })
                     .collect();
                 if !lines.is_empty() {
@@ -464,6 +587,12 @@ impl AppView {
                     self.model.refresh_branch(id);
                 }
             }
+            Command::RefreshFolder => {
+                if let Some(id) = folder {
+                    self.model.refresh_branch(id);
+                }
+            }
+            Command::FavoriteFolder => self.toggle_pin(cx),
             Command::Rescan => {
                 self.model.rescan();
             }
@@ -507,7 +636,15 @@ impl AppView {
             Command::SaveFilter => {
                 self.settings.save_filter(&self.model.filter_draft());
             }
+            Command::Age(days) => self.model.set_filter_age(days),
             Command::Export(format) => self.start_export(format, cx),
+            Command::ExportMap => self.export_map(cx),
+            Command::PickFolder => self.pick_folder(cx),
+            Command::SaveScan => self.save_scan(cx),
+            Command::OpenScan => self.pick_scan(cx),
+            Command::WindowsCleanup => self.open_windows_page("ms-settings:storagesense"),
+            Command::WindowsApps => self.open_windows_page("ms-settings:appsfeatures"),
+            Command::Report(place) => self.open_place(place, cx),
             Command::Settings => self.dialog = Some(Dialog::Settings),
             Command::Diagnostics => self.dialog = Some(Dialog::Diagnostics),
             Command::History => self.dialog = Some(Dialog::History),
@@ -539,6 +676,13 @@ impl AppView {
         }
     }
 
+    fn open_windows_page(&mut self, page: &str) {
+        if let Err(error) = crate::windows::open_with_default_app(Path::new(page)) {
+            self.model
+                .set_message(format!("Nie udało się otworzyć ustawień Windows: {error}"));
+        }
+    }
+
     fn shell(
         &mut self,
         id: Option<NodeId>,
@@ -554,16 +698,134 @@ impl AppView {
         }
     }
 
+    // --- renaming
+
+    fn ask_rename(&mut self, id: NodeId) {
+        let (Some(path), Some(name)) = (self.model.path_of(id), self.model.node_name(id)) else {
+            return;
+        };
+        if self.model.is_scanning()
+            || self.model.refreshing().is_some()
+            || self.model.parent_of(id).is_none()
+        {
+            return;
+        }
+        if protected(&path, &vital_paths()) || !self.model.addressable(id) {
+            self.model.set_message(format!(
+                "Program nie zmienia tej nazwy, bo pozycja jest chroniona: {}",
+                path.display()
+            ));
+            return;
+        }
+        self.dialog = Some(Dialog::Rename(Renaming {
+            id,
+            path,
+            name,
+            error: None,
+        }));
+    }
+
+    /// Typing in the rename dialog. Returns whether the key belonged to it.
+    pub(super) fn rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(Dialog::Rename(renaming)) = &mut self.dialog else {
+            return false;
+        };
+        let keystroke = &event.keystroke;
+        let m = &keystroke.modifiers;
+        match keystroke.key.as_str() {
+            "enter" => {
+                self.confirm_rename(cx);
+                return true;
+            }
+            "backspace" if m.control => {
+                // Drops the last word, or the extension with its dot.
+                let kept = renaming
+                    .name
+                    .trim_end_matches(|c: char| !c.is_alphanumeric())
+                    .trim_end_matches(char::is_alphanumeric)
+                    .len();
+                renaming.name.truncate(kept);
+            }
+            "backspace" => {
+                renaming.name.pop();
+            }
+            "v" if m.control && !m.alt => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    renaming.name.push_str(text.lines().next().unwrap_or(""));
+                }
+            }
+            _ => match &keystroke.key_char {
+                Some(text) if event.prefer_character_input || (!m.control && !m.alt) => {
+                    renaming
+                        .name
+                        .extend(text.chars().filter(|c| !c.is_control()));
+                }
+                _ => return false,
+            },
+        }
+        renaming.error = None;
+        cx.notify();
+        true
+    }
+
+    fn confirm_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Rename(renaming)) = &mut self.dialog else {
+            return;
+        };
+        if self.model.node_name(renaming.id).as_ref() == Some(&renaming.name) {
+            self.dialog = None;
+            cx.notify();
+            return;
+        }
+        // A rename touches one folder entry, so the window can wait for it.
+        let result =
+            match crate::windows::name_problem(&renaming.name) {
+                Some(problem) => Err(problem.to_owned()),
+                None => crate::windows::rename(&renaming.path, &renaming.name).map_err(|error| {
+                    match error.kind() {
+                        std::io::ErrorKind::AlreadyExists => {
+                            "W tym folderze jest już pozycja o tej nazwie.".into()
+                        }
+                        std::io::ErrorKind::NotFound => "Tej pozycji już nie ma na dysku.".into(),
+                        std::io::ErrorKind::PermissionDenied => {
+                            "Brak uprawnień albo pozycja jest teraz używana.".into()
+                        }
+                        _ => error.to_string(),
+                    }
+                }),
+            };
+        match result {
+            Err(error) => renaming.error = Some(error),
+            Ok(()) => {
+                let (id, name) = (renaming.id, renaming.name.clone());
+                self.dialog = None;
+                self.model.renamed(id, &name);
+                self.notice = Some(format!("Zmieniono nazwę na {name}").into());
+            }
+        }
+        cx.notify();
+    }
+
     // --- Recycle Bin
 
     pub(super) fn ask_recycle(&mut self, ids: Vec<NodeId>) {
         if ids.is_empty() || self.model.is_scanning() || self.model.refreshing().is_some() {
             return;
         }
+        // A folder takes everything inside with it.
+        let whole: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let ids: Vec<_> = ids
+            .into_iter()
+            .filter(|&id| {
+                std::iter::successors(self.model.parent_of(id), |&up| self.model.parent_of(up))
+                    .all(|up| !whole.contains(&up))
+            })
+            .collect();
         let vital = vital_paths();
         let mut removal = Removal {
             ids: Vec::new(),
             paths: Vec::new(),
+            hollow: Vec::new(),
             bytes: 0,
             files: 0,
             warning: None,
@@ -572,7 +834,7 @@ impl AppView {
             let Some(path) = self.model.path_of(id) else {
                 continue;
             };
-            if protected(&path, &vital) {
+            if protected(&path, &vital) || !self.model.addressable(id) {
                 self.model.set_message(format!(
                     "Program nie usuwa tej pozycji, bo jest chroniona: {}",
                     path.display()
@@ -591,6 +853,12 @@ impl AppView {
             for &id in &removal.ids {
                 let stats = data.tree.dir_stats(id);
                 removal.files += stats.map_or(1, |s| s.files);
+                // Links and unread folders only look empty.
+                removal.hollow.push(
+                    stats.is_some_and(|s| s.files == 0)
+                        && !data.tree.total(id).incomplete
+                        && data.tree.attributes(id) & 0x400 == 0,
+                );
                 removal.bytes +=
                     stats.map_or_else(|| data.tree.file_bytes(id).unwrap_or(0).into(), |s| s.bytes);
                 system |= data.tree.attributes(id) & 4 != 0;
@@ -603,12 +871,19 @@ impl AppView {
                     .starts_with(&v.to_string_lossy().to_lowercase())
             })
         });
+        let mut warnings = Vec::new();
         if system {
-            removal.warning =
-                Some("Zaznaczenie obejmuje pliki systemu lub zainstalowanych programów.".into());
-        } else if let Some(warning) = self.lost_groups(&removal.ids) {
-            removal.warning = Some(warning);
+            warnings
+                .push("Zaznaczenie obejmuje pliki systemu lub zainstalowanych programów.".into());
         }
+        warnings.extend(self.lost_groups(&removal.ids));
+        if let Some(when) = self.model.saved_time() {
+            warnings.push(format!(
+                "To zapisany skan z {}. Od tego czasu zawartość dysku mogła się zmienić.",
+                crate::metadata::stamp(when)
+            ));
+        }
+        removal.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
         if !removal.ids.is_empty() {
             self.dialog = Some(Dialog::Recycle(removal));
         }
@@ -618,28 +893,38 @@ impl AppView {
         let Some(Dialog::Recycle(removal)) = self.dialog.take() else {
             return;
         };
-        let Removal { ids, paths, .. } = removal;
+        let Removal {
+            ids, paths, hollow, ..
+        } = removal;
         self.notice = Some("Przenoszenie do Kosza…".into());
         let generation = self.model.scan_generation();
         // The shell needs its own thread with a single-threaded apartment.
         let job = cx.background_executor().spawn(async move {
-            let shell = {
-                let paths = paths.clone();
-                std::thread::spawn(move || crate::windows::recycle(&paths))
+            // Something may have been put into an empty folder since the scan.
+            let ready: Vec<_> = paths
+                .iter()
+                .zip(hollow)
+                .filter(|(path, hollow)| !hollow || crate::windows::is_hollow(path))
+                .map(|(path, _)| path.clone())
+                .collect();
+            let kept = paths.len() - ready.len();
+            let result = if ready.is_empty() {
+                Ok(())
+            } else {
+                std::thread::spawn(move || crate::windows::recycle(&ready))
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("przerwany wątek")))
             };
-            let result = shell
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("przerwany wątek")));
             // The disk decides what is gone, whatever the shell reported.
             let entries = ids.into_iter().zip(&paths);
             let gone: Vec<_> = entries
                 .filter(|(_, path)| crate::windows::is_gone(path))
                 .map(|(id, _)| id)
                 .collect();
-            (result, gone)
+            (result, gone, kept)
         });
         cx.spawn(async move |entity, cx| {
-            let (result, gone) = job.await;
+            let (result, gone, kept) = job.await;
             let _ = entity.update(cx, |v, cx| {
                 let gone = if v.model.scan_generation() == generation {
                     v.model.forget(&gone)
@@ -651,7 +936,12 @@ impl AppView {
                 });
                 if let Err(error) = result {
                     v.model.set_message(format!("Kosz: {error}"));
+                } else if kept > 0 {
+                    v.model.set_message(format!(
+                        "Pominięto foldery, które nie są już puste albo ich nie ma: {kept}"
+                    ));
                 }
+                v.load_drives(cx);
                 cx.notify();
             });
         })
@@ -666,19 +956,63 @@ impl AppView {
         else {
             return;
         };
+        let folder = self.model.path_text();
+        let name = file_name("analiza", &folder, format.extension());
+        self.save_as("Eksport", name, cx, move |path, done, cancel| {
+            if format != Format::Html {
+                return crate::export::listing(&data, &base, root, format, path, done, cancel);
+            }
+            let report = crate::analysis::collect(&data, &base, root, cancel, None)
+                .ok_or(std::io::ErrorKind::Interrupted)?;
+            let page = crate::export::html(&report, &folder, unix_now());
+            crate::export::text(path, &page)
+        });
+    }
+
+    fn save_scan(&mut self, cx: &mut Context<Self>) {
+        let Some((data, base)) = self.model.metadata_source() else {
+            return;
+        };
+        let name = file_name(
+            "skan",
+            &base.display().to_string(),
+            crate::archive::EXTENSION,
+        );
+        if !self.model.status_view().has_result {
+            self.model
+                .set_message("Nie ma ukończonego skanu do zapisania.");
+            cx.notify();
+            return;
+        }
+        let when = self.scanned_at.unwrap_or_else(unix_now);
+        self.save_as("Zapis skanu", name, cx, move |path, done, cancel| {
+            crate::archive::save(&data, &base, when, path, done, cancel)
+        });
+    }
+
+    fn export_map(&mut self, cx: &mut Context<Self>) {
+        let Some(cache) = self.map_cache.as_ref().filter(|_| self.report.is_none()) else {
+            return;
+        };
+        let title = self.model.path_text();
+        let picture = map_picture(&cache.base, &title);
+        let name = file_name("mapa", &title, "svg");
+        self.save_as("Eksport", name, cx, move |path, _, _| {
+            crate::export::text(path, &picture)
+        });
+    }
+
+    /// Asks where to put a file and writes it in the background.
+    fn save_as(
+        &mut self,
+        what: &'static str,
+        name: String,
+        cx: &mut Context<Self>,
+        write: impl FnOnce(&Path, &AtomicU64, &AtomicBool) -> std::io::Result<()> + Send + 'static,
+    ) {
         if self.export.is_some() || self.model.is_scanning() {
             return;
         }
-        let folder = self.model.path_text();
-        let name: String = folder
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '-' })
-            .collect();
-        let name = format!(
-            "analiza-{}.{}",
-            name.trim_matches('-').chars().take(60).collect::<String>(),
-            format.extension()
-        );
         let home = std::env::var_os("USERPROFILE").map_or_else(std::env::temp_dir, PathBuf::from);
         let documents = home.join("Documents");
         let start = if documents.is_dir() { documents } else { home };
@@ -696,6 +1030,7 @@ impl AppView {
                 }
             };
             let job = ExportJob {
+                what,
                 done: Default::default(),
                 cancel: Default::default(),
             };
@@ -713,17 +1048,7 @@ impl AppView {
             let path = target.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    if format != Format::Html {
-                        return crate::export::listing(
-                            &data, &base, root, format, &path, &done, &cancel,
-                        );
-                    }
-                    let report = crate::analysis::collect(&data, &base, root, &cancel, None)
-                        .ok_or(std::io::ErrorKind::Interrupted)?;
-                    let page = crate::export::html(&report, &folder, unix_now());
-                    crate::export::text(&path, &page)
-                })
+                .spawn(async move { write(&path, &done, &cancel) })
                 .await;
             let _ = entity.update(cx, |v, cx| {
                 // A newer export may already own the slot.
@@ -736,9 +1061,9 @@ impl AppView {
                 match result {
                     Ok(()) => v.notice = Some(format!("Zapisano {}", target.display()).into()),
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                        v.notice = Some("Eksport anulowano".into());
+                        v.notice = Some(format!("{what}: anulowano").into());
                     }
-                    Err(e) => v.model.set_message(format!("Eksport: {e}")),
+                    Err(e) => v.model.set_message(format!("{what}: {e}")),
                 }
                 cx.notify();
             });
@@ -746,16 +1071,52 @@ impl AppView {
         .detach();
     }
 
+    fn pick_scan(&mut self, cx: &mut Context<Self>) {
+        if self.model.is_scanning() {
+            return;
+        }
+        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Otwórz".into()),
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = chosen.await;
+            let _ = entity.update(cx, |v, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            v.open_scan(path);
+                        }
+                    }
+                    Ok(Err(error)) => v.model.set_message(format!("Wybór pliku: {error}")),
+                    _ => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_scan(&mut self, path: PathBuf) {
+        self.report = None;
+        if let Err(error) = self.model.open_saved(path) {
+            self.model
+                .set_message(format!("Nie udało się otworzyć skanu: {error}"));
+        }
+    }
+
     /// Running background work and its cancel button for the status bar.
     pub(super) fn background_work(&self, cx: &mut Context<Self>) -> Option<Div> {
         let export = self
             .export
             .as_ref()
-            .map(|job| job.done.load(Ordering::Relaxed));
+            .map(|job| (job.what, job.done.load(Ordering::Relaxed)));
         let refresh = self.model.refreshing();
         let text = match (export, refresh) {
-            (Some(0), _) => "Eksport…".to_owned(),
-            (Some(n), _) => format!("Eksport: {} wpisów", format_count(n)),
+            (Some((what, 0)), _) => format!("{what}…"),
+            (Some((what, n)), _) => format!("{what}: {} wpisów", format_count(n)),
             (None, Some(n)) => format!("Odświeżanie folderu: {} plików", format_count(n)),
             (None, None) => return None,
         };
@@ -824,6 +1185,9 @@ impl AppView {
             .border_color(color(LINE_STRONG))
             .rounded(px(4.))
             .shadow_md()
+            // A long menu scrolls in a low window.
+            .max_h(size.height)
+            .overflow_y_scroll()
             .text_size(px(12.5));
         for (index, entry) in menu.items.iter().enumerate() {
             if entry.divided {
@@ -915,6 +1279,23 @@ impl AppView {
                             |_| {},
                         )
                         .on_click(cx.listener(|v, _, _, cx| v.confirm_recycle(cx)))
+                        .into_any_element(),
+                    ),
+                ),
+                Dialog::Rename(renaming) => (
+                    "Zmień nazwę",
+                    520.,
+                    rename_body(renaming).into_any_element(),
+                    Some(
+                        action_button(
+                            cx,
+                            "confirm-rename",
+                            "Zmień nazwę",
+                            "Zmień nazwę na dysku (Enter)",
+                            ButtonState::new(ButtonKind::Primary),
+                            |_| {},
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| v.confirm_rename(cx)))
                         .into_any_element(),
                     ),
                 ),
@@ -1190,6 +1571,145 @@ fn shortcuts_body() -> AnyElement {
     )
 }
 
+/// `prefix-D-Kod.extension` for the file dialog.
+fn file_name(prefix: &str, folder: &str, extension: &str) -> String {
+    let name: String = folder
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let name: String = name.trim_matches('-').chars().take(60).collect();
+    let name = if name.is_empty() {
+        "wszystkie-dyski"
+    } else {
+        &name
+    };
+    format!("{prefix}-{name}.{extension}")
+}
+
+/// The map as it is drawn now, in vectors.
+fn map_picture(map: &MapBase, title: &str) -> String {
+    use std::fmt::Write;
+    let escape = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let fill = |c: Hsla| {
+        let c = gpui::Rgba::from(c);
+        let part = |v: f32| (v * 255.).round() as u8;
+        format!("#{:02x}{:02x}{:02x}", part(c.r), part(c.g), part(c.b))
+    };
+    let (width, height) = map.paints.iter().fold((1f32, 1f32), |(w, h), tile| {
+        (
+            w.max(tile.rect.x + tile.rect.w),
+            h.max(tile.rect.y + tile.rect.h),
+        )
+    });
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {width:.1} {height:.1}\" \
+         width=\"{width:.0}\" height=\"{height:.0}\" \
+         font-family=\"IBM Plex Sans, Segoe UI, sans-serif\">\n<title>{}</title>\n\
+         <rect width=\"100%\" height=\"100%\" fill=\"#{CANVAS:06x}\"/>\n",
+        escape(title)
+    );
+    for tile in map.paints.iter().filter(|tile| tile.paint_visible) {
+        let r = tile.rect;
+        let _ = writeln!(
+            out,
+            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" \
+             fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>",
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            fill(tile.fill),
+            fill(tile.border),
+            tile.border_width
+        );
+    }
+    for label in &map.labels {
+        let r = label.rect;
+        let middle = r.x + r.w / 2.;
+        let lines = 1. + f32::from(u8::from(label.second_line.is_some()));
+        let top = if label.centered {
+            r.y + (r.h - lines * label.line_px) / 2.
+        } else {
+            r.y + 2.
+        };
+        let texts = std::iter::once(&label.text).chain(&label.second_line);
+        for (line, text) in texts.enumerate() {
+            let _ = writeln!(
+                out,
+                "<text x=\"{middle:.1}\" y=\"{:.1}\" font-size=\"{:.1}\" \
+                 text-anchor=\"middle\" fill=\"#{:06x}\">{}</text>",
+                top + (line as f32 + 0.78) * label.line_px,
+                label.font_px,
+                label.color,
+                escape(text)
+            );
+        }
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+fn rename_body(renaming: &Renaming) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .p(px(12.))
+        .child(
+            div()
+                .truncate()
+                .text_ellipsis_start()
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(color(INK_DIM))
+                .child(renaming.path.display().to_string()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(32.))
+                .px(px(8.))
+                .bg(color(CANVAS))
+                .border_1()
+                .border_color(color(LINK))
+                .rounded(px(4.))
+                .text_size(px(14.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_ellipsis_start()
+                        .child(renaming.name.clone()),
+                )
+                .child(div().flex_none().w(px(1.5)).h(px(18.)).bg(color(LINK))),
+        )
+        .child(
+            div()
+                .min_h(px(18.))
+                .text_size(px(12.5))
+                .whitespace_normal()
+                .text_color(color(if renaming.error.is_some() {
+                    ERROR
+                } else {
+                    INK_DIM
+                }))
+                .child(
+                    renaming
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Ctrl+Backspace usuwa ostatnie słowo".into()),
+                ),
+        )
+}
+
 fn removal_body(removal: &Removal) -> Div {
     let count = removal.paths.len();
     let mut body =
@@ -1199,7 +1719,7 @@ fn removal_body(removal: &Removal) -> Div {
             .gap(px(6.))
             .p(px(10.))
             .child(div().text_color(color(INK)).child(format!(
-                "Pozycje: {}   ·   pliki: {}   ·   {}",
+                "Pozycje: {}, pliki: {}, razem {}",
                 format_count(count as u64),
                 format_count(removal.files),
                 format_bytes(removal.bytes)
@@ -1238,9 +1758,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_map_picture_escapes_names() {
+        let tile = Rect {
+            x: 0.,
+            y: 0.,
+            w: 100.,
+            h: 50.,
+        };
+        let map = MapBase {
+            version: 1,
+            paints: vec![TilePaint {
+                category: 0,
+                extension: 0,
+                id: TileId::Other,
+                rect: tile,
+                fill: color(0x123456),
+                selected_fill: color(0),
+                border: color(0),
+                border_width: 1.,
+                paint_visible: true,
+            }],
+            labels: vec![LabelCandidate {
+                id: TileId::Other,
+                centered: false,
+                second_line: Some("1 B".into()),
+                rect: tile,
+                text: "<a> & b".into(),
+                font_px: 12.,
+                line_px: 15.,
+                color: 0xFFFFFF,
+                weight: FontWeight::NORMAL,
+                selected_color: 0,
+                selected_weight: FontWeight::NORMAL,
+                area: 1.,
+                depth: 0,
+            }],
+            aria_label: SharedString::default(),
+            other_pattern: Hsla::default().into(),
+        };
+        let picture = map_picture(&map, "D:\\a&b");
+        assert!(picture.contains("&lt;a&gt; &amp; b</text>"));
+        assert!(picture.contains("<title>D:\\a&amp;b</title>"));
+        assert!(picture.contains("fill=\"#123456\""));
+        assert_eq!(picture.matches("<text").count(), 2);
+        assert_eq!(file_name("mapa", "D:\\", "svg"), "mapa-D.svg");
+        assert_eq!(
+            file_name("skan", "", "adskan"),
+            "skan-wszystkie-dyski.adskan"
+        );
+    }
+
+    #[test]
     fn vital_folders_and_their_parents_are_protected() {
         let vital = [PathBuf::from(r"C:\Windows"), PathBuf::from(r"C:\Users\Ada")];
         for path in [r"C:\", r"c:\windows", r"C:\Users", r"C:\USERS\ada"] {
+            assert!(protected(Path::new(path), &vital), "{path}");
+        }
+        for path in [r"\\?\C:\Windows", r"\\?\c:\users\ADA"] {
             assert!(protected(Path::new(path), &vital), "{path}");
         }
         for path in [r"C:\Windows\Temp\a", r"C:\Users\Ada\x", r"C:\Win", r"D:\a"] {
@@ -1248,6 +1822,8 @@ mod tests {
         }
         let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         assert!(protected(&root.join(r"System32\drivers\etc"), &[]));
+        let long = Path::new(r"\\?\").join(&root).join(r"Fonts\x.ttf");
+        assert!(protected(&long, &[]), "{}", long.display());
         assert!(!protected(&root.join(r"Temp\a.tmp"), &[]));
         assert!(!vital_paths().is_empty());
     }

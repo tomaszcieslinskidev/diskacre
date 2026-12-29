@@ -32,6 +32,8 @@ pub struct FilterDraft {
     pub name: String,
     pub extension: String,
     pub min_bytes: String,
+    /// See [`Filter::age`].
+    pub age: i32,
 }
 
 /// Parsed filter criteria.
@@ -41,6 +43,9 @@ pub struct Filter {
     pub extension: Option<String>,
     pub min_bytes: Option<u64>,
     pub max_bytes: Option<u64>,
+    /// Days since the last change: at most this many when positive, at least
+    /// this many when negative, any when zero.
+    pub age: i32,
 }
 
 impl Filter {
@@ -88,6 +93,7 @@ impl Filter {
             extension,
             min_bytes,
             max_bytes,
+            age: draft.age,
         })
     }
 
@@ -96,6 +102,7 @@ impl Filter {
             && self.extension.is_none()
             && self.min_bytes.is_none()
             && self.max_bytes.is_none()
+            && self.age == 0
     }
 
     /// Name criterion: case-insensitive substring of `name`. Extension criterion: applies only
@@ -276,6 +283,44 @@ fn write_lossy_utf16(units: &[u16], scratch: &mut String) {
     );
 }
 
+/// Bounds of the modification time in Unix seconds.
+#[derive(Clone, Copy)]
+struct Dates {
+    from: u32,
+    to: u32,
+}
+
+impl Dates {
+    fn new(age: i32) -> Option<Self> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as u32);
+        let limit = now.saturating_sub(age.unsigned_abs().saturating_mul(86_400));
+        match age {
+            0 => None,
+            1.. => Some(Self {
+                from: limit.max(1),
+                to: u32::MAX,
+            }),
+            _ => Some(Self { from: 1, to: limit }),
+        }
+    }
+
+    /// Unknown times are stored as zero and never fit.
+    fn contains(self, time: u32) -> bool {
+        (self.from..=self.to).contains(&time)
+    }
+}
+
+/// Last change of a file, or the newest one below a folder.
+fn changed(tree: &Tree, id: NodeId) -> u32 {
+    if tree.is_dir(id) {
+        tree.dir_stats(id).map_or(0, |stats| stats.newest)
+    } else {
+        tree.modified(id).unwrap_or(0)
+    }
+}
+
 /// Accumulates the filter view in one pass over the scope entries.
 pub(crate) struct ViewBuilder<'a> {
     /// Whether names matter, so that they need to be read at all.
@@ -284,6 +329,7 @@ pub(crate) struct ViewBuilder<'a> {
     criteria: TextCriteria<'a>,
     min_bytes: Option<u64>,
     max_bytes: Option<u64>,
+    dates: Option<Dates>,
     matched: Vec<FilterMatch>,
     unresolved: Vec<NodeId>,
     matched_known_bytes: Option<u64>,
@@ -303,6 +349,7 @@ impl<'a> ViewBuilder<'a> {
             criteria: TextCriteria::new(filter),
             min_bytes: filter.min_bytes,
             max_bytes: filter.max_bytes,
+            dates: Dates::new(filter.age),
             matched: Vec::with_capacity(INITIAL_MATCHED_CAPACITY),
             unresolved: Vec::new(),
             matched_known_bytes: Some(0),
@@ -321,7 +368,11 @@ impl<'a> ViewBuilder<'a> {
         } else {
             tree.file_bytes(id)
         };
-        if !self.begin_entry(bytes) {
+        if !self.begin_entry(bytes)
+            || self
+                .dates
+                .is_some_and(|dates| !dates.contains(changed(tree, id)))
+        {
             return;
         }
         if !self.decode {
@@ -548,6 +599,7 @@ pub(crate) struct FileMatcher<'a> {
     criteria: TextCriteria<'a>,
     minimum: u64,
     maximum: u64,
+    dates: Option<Dates>,
     recent: [Option<(u64, bool)>; 32],
     decoded: String,
     lower: String,
@@ -559,13 +611,17 @@ impl<'a> FileMatcher<'a> {
             criteria: TextCriteria::new(filter),
             minimum: filter.min_bytes.unwrap_or_default(),
             maximum: filter.max_bytes.unwrap_or(u64::MAX),
+            dates: Dates::new(filter.age),
             recent: [None; 32],
             decoded: String::new(),
             lower: String::new(),
         }
     }
-    pub fn accepts(&mut self, units: &[u16], bytes: u64) -> bool {
-        if bytes < self.minimum || bytes > self.maximum {
+    pub fn accepts(&mut self, units: &[u16], bytes: u64, modified: u32) -> bool {
+        if bytes < self.minimum
+            || bytes > self.maximum
+            || self.dates.is_some_and(|dates| !dates.contains(modified))
+        {
             return false;
         }
         if self.criteria.name.is_none() {
@@ -931,6 +987,53 @@ mod tests {
     }
 
     #[test]
+    fn dates_limit_files_and_the_newest_file_of_a_folder() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let file = |tree: &mut Tree, parent, name: &str, age_days: u32| {
+            let meta = crate::tree::FileMeta {
+                modified: if age_days == u32::MAX {
+                    0
+                } else {
+                    now - age_days * 86_400
+                },
+                ..Default::default()
+            };
+            tree.add_file_with(parent, &wide(name), Some(1), meta)
+        };
+        let fresh = file(&mut tree, root, "fresh", 2);
+        let old = file(&mut tree, root, "old", 800);
+        file(&mut tree, root, "unknown", u32::MAX);
+        let mixed = tree.add_dir(root, &wide("mixed"));
+        file(&mut tree, mixed, "new", 1);
+        file(&mut tree, mixed, "ancient", 5000);
+        let empty = tree.add_dir(root, &wide("empty"));
+        for id in [mixed, empty, root] {
+            tree.seal_dir(id);
+        }
+        tree.finalize();
+        let found = |age| {
+            let filter = Filter {
+                age,
+                ..Default::default()
+            };
+            assert_eq!(filter.is_empty(), age == 0);
+            let mut view = ViewBuilder::new(&filter);
+            tree.children(root).for_each(|id| view.add(&tree, id));
+            let view = view.finish(ScanId::next(), 0, 0);
+            view.matched.iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(found(7), [fresh, mixed]);
+        assert_eq!(found(-365), [old]);
+        assert_eq!(found(0).len(), 5);
+        assert_eq!(found(i32::MIN), []);
+    }
+
+    #[test]
     fn empty_filter_matches_every_entry_and_shares_one_view() {
         let mut tree = Tree::new();
         let root = tree.root();
@@ -1003,6 +1106,7 @@ mod tests {
             extension: Some("zip".into()),
             min_bytes: Some(500),
             max_bytes: None,
+            age: 0,
         };
         let generation = ScanId::next();
         let view = filter.evaluate(generation, 5, 1, &entries);
@@ -1038,6 +1142,7 @@ mod tests {
             name: " raport ".into(),
             extension: " .zip ".into(),
             min_bytes: " 500 ".into(),
+            age: 0,
         };
         let parsed = Filter::from_draft(&draft).unwrap();
         assert_eq!(parsed, filter);
@@ -1065,6 +1170,7 @@ mod tests {
             extension: Some("zip".into()),
             min_bytes: Some(500),
             max_bytes: None,
+            age: 0,
         };
         let generation = ScanId::next();
         let view = filter.evaluate(generation, 9, 4, &entries);
@@ -1175,6 +1281,7 @@ mod tests {
             extension: None,
             min_bytes: Some(500),
             max_bytes: None,
+            age: 0,
         };
         let view = filter.evaluate(generation, 3, 1, &entries);
         assert_eq!(
@@ -1353,6 +1460,7 @@ mod tests {
                 name: name.into(),
                 extension: extension.into(),
                 min_bytes: "1..2".into(),
+                age: 0,
             })
             .unwrap();
             let mut matcher = FileMatcher::new(&f);
@@ -1371,7 +1479,7 @@ mod tests {
             ] {
                 for n in 0..4 {
                     assert_eq!(
-                        matcher.accepts(&wide(s), n),
+                        matcher.accepts(&wide(s), n, 0),
                         (1..=2).contains(&n) && f.matches_text(s, false),
                         "{s} {extension}"
                     );
@@ -1396,6 +1504,7 @@ mod tests {
                 name: "raport".into(),
                 extension: "zip".into(),
                 min_bytes: bad.into(),
+                age: 0,
             };
             let error = Filter::from_draft(&draft).expect_err(bad);
             assert!(
@@ -1432,6 +1541,7 @@ mod tests {
             name: "   ".into(),
             extension: "  ".into(),
             min_bytes: "\t".into(),
+            age: 0,
         })
         .unwrap();
         assert_eq!(empty, Filter::default());
@@ -1460,6 +1570,7 @@ mod tests {
             extension: None,
             min_bytes: Some(100),
             max_bytes: None,
+            age: 0,
         };
         let entries = vec![
             FilterEntry {
@@ -1511,6 +1622,7 @@ mod tests {
             extension: None,
             min_bytes: Some(100),
             max_bytes: None,
+            age: 0,
         };
         let all = entries_from_tree(&tree, root);
         let view = named.evaluate(ScanId::next(), 1, 1, &all);
@@ -1543,6 +1655,7 @@ mod tests {
             name: "   ".into(),
             extension: " . ".into(),
             min_bytes: " 100 ".into(),
+            age: 0,
         })
         .unwrap();
         assert_eq!(parsed, threshold_only);
@@ -1578,6 +1691,7 @@ mod tests {
             extension: Some("zip".into()),
             min_bytes: None,
             max_bytes: None,
+            age: 0,
         };
         assert!(name_and_ext.matches_text("raport.zip", true));
         assert!(name_and_ext.matches_text("raport.zip", false));
@@ -1591,6 +1705,7 @@ mod tests {
             extension: Some("TXT".into()),
             min_bytes: None,
             max_bytes: None,
+            age: 0,
         };
         assert!(upper.matches_text("raport.txt", false));
         assert!(upper.matches_text("A.TXT", false));
@@ -1657,6 +1772,7 @@ mod tests {
             extension: None,
             min_bytes: None,
             max_bytes: None,
+            age: 0,
         };
         let view = max_only.evaluate(generation, 0, 0, &entries);
         // max.bin plus the overflowing directory both match the name.
@@ -1669,6 +1785,7 @@ mod tests {
             extension: None,
             min_bytes: None,
             max_bytes: None,
+            age: 0,
         };
         let only_one = vec![FilterEntry {
             id: one,
@@ -1822,6 +1939,7 @@ mod tests {
             extension: Some("zip".into()),
             min_bytes: Some(500),
             max_bytes: None,
+            age: 0,
         };
         let generation = ScanId::next();
         let first = filter.evaluate(generation, 7, 1, &entries);
@@ -1844,6 +1962,7 @@ mod tests {
             extension: Some("zip".into()),
             min_bytes: Some(500),
             max_bytes: None,
+            age: 0,
         };
         let narrowed_view = narrowed.evaluate(generation, 7, 3, &entries);
         assert_ne!(narrowed_view.matched, first.matched);
@@ -2164,12 +2283,14 @@ mod tests {
                 extension: Some("zip".into()),
                 min_bytes: None,
                 max_bytes: None,
+                age: 0,
             },
             Filter {
                 name: Some("łódź".into()),
                 extension: Some("txt".into()),
                 min_bytes: None,
                 max_bytes: None,
+                age: 0,
             },
         ];
         for filter in &filters {
@@ -2279,12 +2400,14 @@ mod tests {
                 extension: Some("zip".into()),
                 min_bytes: Some(100),
                 max_bytes: None,
+                age: 0,
             },
             Filter {
                 name: Some("łódź".into()),
                 extension: Some("txt".into()),
                 min_bytes: Some(0),
                 max_bytes: None,
+                age: 0,
             },
         ];
         let generation = ScanId::next();
@@ -2301,6 +2424,7 @@ mod tests {
             extension: Some("txt".into()),
             min_bytes: Some(5),
             max_bytes: None,
+            age: 0,
         };
         assert_eq!(
             nested.evaluate_tree(generation, 7, 9, &tree, lodz_dir),
@@ -2481,18 +2605,21 @@ mod tests {
                 extension: Some("zip".into()),
                 min_bytes: None,
                 max_bytes: None,
+                age: 0,
             },
             Filter {
                 name: Some("łódź".into()),
                 extension: Some("TXT".into()),
                 min_bytes: None,
                 max_bytes: None,
+                age: 0,
             },
             Filter {
                 name: Some("file.".into()),
                 extension: Some("ZIP".into()),
                 min_bytes: None,
                 max_bytes: None,
+                age: 0,
             },
         ];
         let generation = ScanId::next();

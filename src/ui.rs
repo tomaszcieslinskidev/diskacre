@@ -6,10 +6,15 @@
 //! happens here.
 
 mod commands;
+mod details;
 #[cfg(all(test, feature = "gui-test"))]
 mod headless;
+mod kit;
 mod panels;
 mod reports;
+#[cfg(all(test, feature = "gui-test"))]
+mod shots;
+mod start;
 use commands::{Command, Toggle};
 use panels::Divider;
 use std::borrow::Cow;
@@ -52,7 +57,9 @@ const EDGE: u32 = 0xD5E8FB;
 const INK: u32 = 0xEDF1F5;
 const INK_SOFT: u32 = 0xDFE7F0;
 const INK_MUTED: u32 = 0xC7CFD6;
-const INK_DIM: u32 = 0xB1BCC7;
+const INK_DIM: u32 = 0xA3AFBB;
+const INK_FAINT: u32 = 0x74818E;
+const FOLDER_ICON: u32 = 0xD9A760;
 const BUTTON: u32 = 0x323941;
 const BUTTON_HOVER: u32 = 0x414A53;
 const HOVER: u32 = 0x303E4B;
@@ -111,6 +118,8 @@ fn popup_origin((x, y): (f32, f32), width: f32, height: f32, w: f32, h: f32) -> 
 
 // Fixed layout dimensions shared by the renderer and the map geometry.
 const TOP_BAR_HEIGHT: f32 = 36.0;
+/// Windows below this width get shorter bars.
+const NARROW: f32 = 1060.;
 const TOOLBAR_HEIGHT: f32 = 36.0;
 const PIN_BAR_HEIGHT: f32 = 26.0;
 const FILTER_BAR_HEIGHT: f32 = 34.0;
@@ -140,10 +149,12 @@ pub(crate) fn run(path: PathBuf, workers: usize) -> ExitCode {
             .is_none()
             .then(Settings::directory)
             .flatten();
+        // `DISK_GUI_PROFILE_VIEW=full` measures with the tree, the list and the map.
+        let full = std::env::var_os("DISK_GUI_PROFILE_VIEW").is_some_and(|v| v == "full");
         let settings = store.as_deref().map_or_else(
             || Settings {
-                view: ViewMode::Map,
-                tree_open: false,
+                view: if full { ViewMode::Split } else { ViewMode::Map },
+                tree_open: full,
                 ..Settings::default()
             },
             Settings::load,
@@ -336,7 +347,8 @@ impl StatusTexts {
         let phase_label = SharedString::new(&view.phase_label);
         let detail = SharedString::new(&view.detail);
         let files = SharedString::from(format_count(view.files));
-        let directories = SharedString::from(format_count(view.directories));
+        let directories = // The scanned folder itself does not count, as in the details.
+        SharedString::from(format_count(view.directories.saturating_sub(1)));
         Self {
             view,
             phase_label,
@@ -392,14 +404,19 @@ struct DetailsText {
     size: SizeState,
     share: Option<Share>,
     name: SharedString,
-    kind: &'static str,
     extension: Option<SharedString>,
     fill: u32,
     known_size: Option<SharedString>,
     reason_line: Option<SharedString>,
-    share_line: Option<SharedString>,
-    open_file_aria: Option<SharedString>,
-    open_folder_aria: Option<SharedString>,
+}
+
+/// Name of the scanned folder itself, or its drive.
+fn root_label(path: &std::path::Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None if path.as_os_str().is_empty() => crate::app::ALL_DRIVES.to_owned(),
+        None => path.display().to_string(),
+    }
 }
 
 impl DetailsText {
@@ -431,21 +448,19 @@ impl DetailsText {
                     .node_name(id)
                     .filter(|name| !name.is_empty())
                     .map_or_else(
-                        || SharedString::new_static("(katalog główny)"),
+                        || SharedString::from(root_label(&details.path)),
                         SharedString::from,
                     ),
-                DetailsSubject::Issue(_) => SharedString::new_static("(katalog główny)"),
+                DetailsSubject::Issue(_) => SharedString::from(root_label(&details.path)),
             }
         } else {
             SharedString::new(&details.name)
         };
-        let (kind, extension) = match details.subject {
-            DetailsSubject::Issue(_) => ("Luka pokrycia", None),
-            DetailsSubject::Node(_) => {
-                let (_, extension) = details_kind_badge(&name, details.is_dir);
-                let kind = if details.is_dir { "Katalog" } else { "Plik" };
-                (kind, extension.map(SharedString::from))
+        let extension = match details.subject {
+            DetailsSubject::Node(_) if !details.is_dir => {
+                normalized_extension(&name).map(SharedString::from)
             }
+            _ => None,
         };
         let fill = tile_fill(false, false, 0, &name);
         let known_size = match details.size {
@@ -456,21 +471,6 @@ impl DetailsText {
             .reason
             .as_ref()
             .map(|reason| SharedString::from(format!("Powód: {reason}")));
-        let share_line = details
-            .share
-            .map(|share| SharedString::from(share_caption(share)));
-        let open_file_aria = match details.subject {
-            DetailsSubject::Node(_) if !details.is_dir => Some(SharedString::from(format!(
-                "Otwórz plik {name} w domyślnej aplikacji"
-            ))),
-            _ => None,
-        };
-        let open_folder_aria = match details.subject {
-            DetailsSubject::Node(id) if details.is_dir && folder != Some(id) => {
-                Some(SharedString::from(format!("Otwórz folder {name}")))
-            }
-            _ => None,
-        };
         Self {
             generation,
             folder,
@@ -481,14 +481,10 @@ impl DetailsText {
             size: details.size,
             share: details.share,
             name,
-            kind,
             extension,
             fill,
             known_size,
             reason_line,
-            share_line,
-            open_file_aria,
-            open_folder_aria,
         }
     }
 }
@@ -554,14 +550,19 @@ struct AppView {
     alternate_baseline: Option<std::sync::Arc<crate::changes::Snapshot>>,
     deep_changes: bool,
     model: AppModel,
-    awaiting_view: bool,
     first_paint: Rc<Cell<Option<std::time::Instant>>>,
+    /// First paint of the map of a finished scan.
+    final_paint: Rc<Cell<Option<std::time::Instant>>>,
     paint_generation: Option<crate::scan::ScanId>,
     focus_handle: FocusHandle,
     drives: Vec<DriveButton>,
     list_scroll: UniformListScrollHandle,
     list_folder: Option<NodeId>,
     issues_scroll: UniformListScrollHandle,
+    /// Whether the technical part of the details panel is unfolded.
+    technical_open: bool,
+    /// When the shown scan finished.
+    scanned_at: Option<u32>,
     map_bounds: Rc<Cell<Bounds<Pixels>>>,
     hover_tile: Option<TileId>,
     hover_anchor: (f32, f32),
@@ -744,7 +745,16 @@ impl AppView {
             .then(|| std::env::var("DISK_GUI_PROFILE").ok())
             .flatten()
             .filter(|v| matches!(v.as_str(), "mft" | "win32"));
+        let mut wake = crate::wake::Listener::new();
+        let mut measuring = profile.is_some();
         let mut finished = false;
+        let mut settle = 0;
+        // `DISK_GUI_PROFILE_RUNS=n` repeats the scan in the same window, so that
+        // later runs replace a result instead of starting empty.
+        let mut runs_left = std::env::var("DISK_GUI_PROFILE_RUNS")
+            .ok()
+            .and_then(|runs| runs.parse::<u32>().ok())
+            .map_or(1, |runs| runs.clamp(1, 20));
         let focus_handle = cx.focus_handle();
         let mut last_ram = std::time::Instant::now();
         let mut last_save = std::time::Instant::now();
@@ -789,7 +799,21 @@ impl AppView {
                     Ok(interval) => interval,
                     Err(_) => break,
                 };
-                cx.background_executor().timer(interval).await;
+                // A finished scan or view wakes the window at once. The timer
+                // only paces progress and housekeeping.
+                let mut timer = std::pin::pin!(cx.background_executor().timer(interval));
+                std::future::poll_fn(|task| {
+                    if timer.as_mut().poll(task).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    // Tests step the clock themselves, and scans of other
+                    // tests in the same process would wake this window too.
+                    if cfg!(test) {
+                        return std::task::Poll::Pending;
+                    }
+                    wake.poll(task)
+                })
+                .await;
                 let updated = entity.update(cx, |view, cx| {
                     let changed = view.model.poll();
                     if view.expire_notice() {
@@ -800,16 +824,36 @@ impl AppView {
                         view.save_settings(cx);
                     }
                     if !view.model.is_scanning() {
-                        view.record_scan();
+                        view.record_scan(cx);
                     }
-                    if profile.is_some() && !view.model.is_scanning() {
+                    if measuring && !view.model.is_scanning() {
+                        // An empty result paints no tile, so do not wait for one forever.
+                        settle += 1;
                         if finished
-                            && let Some(metrics) = view.model.gui_metrics(view.first_paint.get())
+                            && (view.final_paint.get().is_some() || settle > 20)
+                            && let Some(metrics) = view
+                                .model
+                                .gui_metrics(view.first_paint.get(), view.final_paint.get())
                         {
+                            settle = 0;
                             println!("{metrics}");
-                            cx.quit();
+                            runs_left = runs_left.saturating_sub(1);
+                            let again = runs_left > 0
+                                && match profile.as_deref() {
+                                    Some("mft") => view.model.start_mft(),
+                                    _ => view.model.start_scan(),
+                                };
+                            if again {
+                                // Frames of this run must not count for the next one.
+                                view.first_paint = Rc::new(Cell::new(None));
+                                view.final_paint = Rc::new(Cell::new(None));
+                            } else {
+                                // Quitting takes a moment and the loop may run again.
+                                measuring = false;
+                                cx.quit();
+                            }
                         }
-                        finished = true;
+                        finished = !view.model.is_scanning();
                     }
                     let sample = view.model.ram.is_some() && last_ram.elapsed() >= POLL_IDLE;
                     if sample {
@@ -860,8 +904,8 @@ impl AppView {
             baseline: None,
             alternate_baseline: None,
             deep_changes: false,
-            awaiting_view: false,
             first_paint: Rc::new(Cell::new(None)),
+            final_paint: Rc::new(Cell::new(None)),
             paint_generation: None,
             model,
             focus_handle,
@@ -869,6 +913,8 @@ impl AppView {
             list_scroll: UniformListScrollHandle::default(),
             list_folder: None,
             issues_scroll: UniformListScrollHandle::default(),
+            technical_open: false,
+            scanned_at: None,
             map_bounds: Rc::new(Cell::new(Bounds::default())),
             hover_tile: None,
             hover_anchor: (0., 0.),
@@ -891,22 +937,7 @@ impl AppView {
             levels_cache: RefCell::new((0, SharedString::default())),
             issues_title_cache: RefCell::new(None),
         };
-        let roots: Vec<_> = view.drives.iter().map(|d| d.name.clone()).collect();
-        for (index, root) in roots.into_iter().enumerate() {
-            let job = cx
-                .background_executor()
-                .spawn(async move { drive_usage(&root) });
-            cx.spawn(async move |entity, cx| {
-                let usage = job.await;
-                let _ = entity.update(cx, |v, cx| {
-                    v.drives[index].usage = usage;
-                    if v.model.scan_generation().is_none() {
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
+        view.load_drives(cx);
         window.focus(&view.focus_handle, cx);
         let entity = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -914,33 +945,6 @@ impl AppView {
             true
         });
         view
-    }
-
-    /// Shows a large list or map as soon as it is ready. The regular polling
-    /// would leave the previous one on screen for too long.
-    fn await_view(&mut self, cx: &mut Context<Self>) {
-        if self.awaiting_view || !self.model.building() {
-            return;
-        }
-        self.awaiting_view = true;
-        cx.spawn(async move |entity, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(4))
-                    .await;
-                let waiting = entity.update(cx, |view, cx| {
-                    if view.model.poll() {
-                        cx.notify();
-                    }
-                    view.awaiting_view = view.model.building();
-                    view.awaiting_view
-                });
-                if !matches!(waiting, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     /// Whether background work needs its progress redrawn.
@@ -1019,26 +1023,28 @@ impl AppView {
     }
 
     /// Adds a finished scan to the history once.
-    fn record_scan(&mut self) {
+    fn record_scan(&mut self, cx: &mut Context<Self>) {
         let generation = self.model.scan_generation();
         if generation.is_none() || self.recorded == generation {
             return;
         }
         self.recorded = generation;
+        self.scanned_at = Some(crate::settings::unix_now());
+        self.load_drives(cx);
         if let Some(record) = self.model.finished_record() {
             self.settings.record(record);
         }
     }
 
     /// Drops cached views of entries that were removed or replaced.
-    fn follow_structure(&mut self) {
+    fn follow_structure(&mut self, cx: &mut Context<Self>) {
         if self.structure == self.model.structure() {
             return;
         }
         self.structure = self.model.structure();
         self.metadata.generation = None;
         self.tree_folder = None;
-        self.prune_report();
+        self.prune_report(cx);
     }
 
     /// Selects an entry found in a report and shows it in the list.
@@ -1067,7 +1073,10 @@ impl AppView {
         let m = &keystroke.modifiers;
         if self.menu.is_some() || self.dialog.is_some() {
             // Only Escape reaches an open menu or dialog, so typing cannot
-            // confirm anything by accident.
+            // confirm anything by accident. Renaming needs the typed text.
+            if self.menu.is_none() && self.rename_key(event, cx) {
+                return true;
+            }
             if key == "escape" {
                 self.close_overlay();
                 cx.notify();
@@ -1076,12 +1085,27 @@ impl AppView {
         }
         let control = m.control && !m.alt;
         let command = match key {
+            "4" if control => {
+                if !self.model.is_scanning() {
+                    self.show_types(cx);
+                }
+                return true;
+            }
             "1" if control => Command::View(ViewMode::List),
             "2" if control => Command::View(ViewMode::Split),
             "3" if control => Command::View(ViewMode::Map),
             "b" if control => Command::Toggle(Toggle::Tree),
             "p" if control => Command::Toggle(Toggle::Details),
             "e" if control && self.report.is_none() => Command::Show,
+            "o" if control => Command::PickFolder,
+            "s" if control => Command::SaveScan,
+            "f2" => {
+                // Ticked rows of a report count before the hidden list.
+                if let Some(panel) = &self.report {
+                    self.targets = panel.ticked();
+                }
+                Command::Rename
+            }
             "f5" if control => Command::Rescan,
             "f5" => {
                 if let Some(folder) = self.model.folder() {
@@ -1102,6 +1126,10 @@ impl AppView {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
         let modifiers = &keystroke.modifiers;
+        // A key held down after closing a dialog must not start anything new.
+        if event.is_held && matches!(key, "enter" | "delete" | "f2") {
+            return;
+        }
         if self.global_key(event, cx) {
             return;
         }
@@ -1524,7 +1552,9 @@ impl AppView {
                     )),
             );
 
-        for (index, drive) in self.drives.iter().enumerate() {
+        // The start page has a card for every drive and its own buttons.
+        let start = !has_generation;
+        for (index, drive) in self.drives.iter().enumerate().filter(|_| !start) {
             let active = source_value.as_ref() == drive.name;
             let label = drive.label.clone();
             let aria = drive.aria.clone();
@@ -1539,8 +1569,8 @@ impl AppView {
             ));
         }
 
-        bar = bar
-            .child(action_button(
+        if !start {
+            bar = bar.child(action_button(
                 cx,
                 "all-drives",
                 "Wszystkie dyski",
@@ -1549,24 +1579,36 @@ impl AppView {
                 |model| {
                     model.start_all_drives();
                 },
-            ))
-            .child(action_button(
-                cx,
-                "btn-scan",
-                scan_label,
-                scan_label,
-                ButtonState::new(ButtonKind::Primary).enabled(status.can_start),
-                |model| {
-                    if model.is_scanning() {
-                        return;
-                    }
-                    if model.is_all_drives() && model.source_input().trim().is_empty() {
-                        model.rescan();
-                    } else {
-                        model.start_scan();
-                    }
-                },
             ));
+            bar = bar.child(
+                action_button(
+                    cx,
+                    "pick-folder",
+                    "Wybierz folder…",
+                    "Wybierz folder w oknie systemowym (Ctrl+O)",
+                    ButtonState::new(ButtonKind::Outline),
+                    |_| {},
+                )
+                .on_click(cx.listener(|v, _, _, cx| v.pick_folder(cx))),
+            );
+        }
+        bar = bar.child(action_button(
+            cx,
+            "btn-scan",
+            scan_label,
+            scan_label,
+            ButtonState::new(ButtonKind::Primary).enabled(status.can_start),
+            |model| {
+                if model.is_scanning() {
+                    return;
+                }
+                if model.is_all_drives() && model.source_input().trim().is_empty() {
+                    model.rescan();
+                } else {
+                    model.start_scan();
+                }
+            },
+        ));
         if !scanning
             && crate::scan::volume_root(std::path::Path::new(source_value.trim())).is_some()
         {
@@ -1591,6 +1633,15 @@ impl AppView {
                 |model| model.cancel_scan(),
             ));
         }
+        if start {
+            bar = bar.child(div().flex_1()).child(
+                menu_button("btn-start-menu", "⋯", "Ustawienia i narzędzia")
+                    .text_size(px(16.))
+                    .on_click(cx.listener(|v, event: &ClickEvent, _, cx| {
+                        v.open_main_menu(event.position(), cx);
+                    })),
+            );
+        }
         bar.into_any_element()
     }
 
@@ -1601,7 +1652,8 @@ impl AppView {
         }
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// A narrow window leaves out what the menu and the keys offer as well.
+    fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let crumbs = self.model.breadcrumb();
         let toolbar_crumbs = self.toolbar_crumbs(&crumbs);
         let can_back = self.model.can_go_back();
@@ -1614,6 +1666,8 @@ impl AppView {
 
         let separator = || div().flex_none().w(px(1.)).h(px(18.)).bg(color(LINE));
 
+        let ready = !self.model.is_scanning() && self.model.folder().is_some();
+        let (types, changes) = (self.shows_types(), self.shows_changes());
         let segments = div()
             .flex()
             .flex_none()
@@ -1647,13 +1701,36 @@ impl AppView {
                 self.report.is_none() && view_mode == ViewMode::Map,
                 |model| model.set_view_mode(ViewMode::Map),
             ))
-            .when(
-                !self.model.is_scanning() && self.model.folder().is_some(),
-                |bar| {
-                    bar.child(self.report_toggle(cx))
-                        .child(self.delta_toggle(cx))
-                },
-            );
+            .when(ready, |bar| {
+                let analysis = self.report.is_some() && !types && !changes;
+                bar.child(
+                    segment_look(
+                        "btn-view-types",
+                        "Typy",
+                        "Miejsce zajęte przez typy plików (Ctrl+4)",
+                        types,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.show_types(cx))),
+                )
+                .child(
+                    segment_look(
+                        "analysis",
+                        "Analiza",
+                        "Raporty o tym folderze (Ctrl+I)",
+                        analysis,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_report(cx))),
+                )
+                .child(
+                    segment_look(
+                        "changes",
+                        "Zmiany",
+                        "Zmiany od zapisanej migawki (Ctrl+G)",
+                        changes,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_delta(cx))),
+                )
+            });
 
         let mut crumbs_bar = div()
             .flex()
@@ -1801,23 +1878,26 @@ impl AppView {
                     .border_1()
                     .border_color(color(LINE_STRONG)),
             )
-            .when(!crumbs.is_empty() && !self.model.is_scanning(), |bar| {
-                let active = self.settings.is_favorite(&self.model.path_text());
-                bar.child(
-                    div()
-                        .id("toggle-pin")
-                        .role(Role::Button)
-                        .aria_label("Ulubiony folder (Ctrl+D)")
-                        .tooltip(panels::tip("Ulubiony folder (Ctrl+D)"))
-                        .cursor_pointer()
-                        .px(px(5.))
-                        .text_size(px(18.))
-                        .text_color(color(if active { WARNING } else { INK_DIM }))
-                        .hover(|s| s.bg(color(HOVER)))
-                        .child(if active { "★" } else { "☆" })
-                        .on_click(cx.listener(|v, _, _, cx| v.toggle_pin(cx))),
-                )
-            })
+            .when(
+                !narrow && !crumbs.is_empty() && !self.model.is_scanning(),
+                |bar| {
+                    let active = self.settings.is_favorite(&self.model.path_text());
+                    bar.child(
+                        div()
+                            .id("toggle-pin")
+                            .role(Role::Button)
+                            .aria_label("Ulubiony folder (Ctrl+D)")
+                            .tooltip(panels::tip("Ulubiony folder (Ctrl+D)"))
+                            .cursor_pointer()
+                            .px(px(5.))
+                            .text_size(px(18.))
+                            .text_color(color(if active { WARNING } else { INK_DIM }))
+                            .hover(|s| s.bg(color(HOVER)))
+                            .child(if active { "★" } else { "☆" })
+                            .on_click(cx.listener(|v, _, _, cx| v.toggle_pin(cx))),
+                    )
+                },
+            )
             .when(!source_visible, |bar| {
                 if self.model.is_scanning() {
                     bar.child(action_button(
@@ -1828,6 +1908,8 @@ impl AppView {
                         ButtonState::new(ButtonKind::Secondary),
                         |model| model.cancel_scan(),
                     ))
+                } else if narrow {
+                    bar
                 } else {
                     bar.child(action_button(
                         cx,
@@ -1896,7 +1978,8 @@ impl AppView {
         .into_any_element()
     }
 
-    fn render_filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_filter_bar(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let field = |width: f32| Some(if narrow { width * 0.72 } else { width });
         let draft = self.model.filter_draft();
         let focus = self.model.focus();
         let filter_active = !self.model.filter().is_empty();
@@ -1933,7 +2016,7 @@ impl AppView {
                     value: SharedString::new(&draft.name),
                     focus: Focus::FilterName,
                     focused: focus == Focus::FilterName,
-                    width: Some(170.0),
+                    width: field(170.0),
                 },
             ))
             .child(text_field(
@@ -1945,7 +2028,7 @@ impl AppView {
                     value: SharedString::new(&draft.extension),
                     focus: Focus::FilterExtension,
                     focused: focus == Focus::FilterExtension,
-                    width: Some(130.0),
+                    width: field(130.0),
                 },
             ))
             .child(text_field(
@@ -1957,9 +2040,20 @@ impl AppView {
                     value: SharedString::new(&draft.min_bytes),
                     focus: Focus::FilterMinimum,
                     focused: focus == Focus::FilterMinimum,
-                    width: Some(145.0),
+                    width: field(145.0),
                 },
             ))
+            .child(
+                menu_button(
+                    "filter-age",
+                    format!("{} ▾", crate::settings::age_label(draft.age)),
+                    "Data ostatniej zmiany",
+                )
+                .when(draft.age != 0, |el| el.text_color(color(LINK)))
+                .on_click(cx.listener(|v, event: &ClickEvent, _, cx| {
+                    v.open_age_menu(event.position(), cx);
+                })),
+            )
             .when(
                 filter_active
                     && error.is_none()
@@ -1978,7 +2072,12 @@ impl AppView {
                             .bg(color(ROW_ACTIVE))
                             .text_color(color(LINK))
                             .hover(|s| s.bg(color(HOVER)))
-                            .child("W podfolderach  Ctrl+Enter")
+                            .tooltip(panels::tip("Ctrl+Enter"))
+                            .child(if narrow {
+                                "W podfolderach"
+                            } else {
+                                "Szukaj w podfolderach"
+                            })
                             .on_click(cx.listener(|v, _, _, cx| v.search_files(cx))),
                     )
                 },
@@ -2036,10 +2135,19 @@ impl AppView {
                 .child(self.divider(Divider::Tree, cx));
         }
         if self.report.is_some() {
-            return row.child(self.render_report(cx)).into_any_element();
+            self.load_first_type(frame.center, cx);
+            row = row.child(self.render_report(frame.center, cx));
+            if frame.details > 0. {
+                row = row
+                    .child(self.divider(Divider::Details, cx))
+                    .child(self.render_details(frame.details, cx, details, can_explore));
+            }
+            return row.into_any_element();
         }
         if self.model.scan_generation().is_none() {
-            return row.child(self.start_page(cx)).into_any_element();
+            return row
+                .child(self.start_page(frame.center, cx))
+                .into_any_element();
         }
         let mut center = div()
             .flex()
@@ -2190,11 +2298,18 @@ impl AppView {
             };
             let mut block = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(10.))
                 .p(px(12.))
                 .text_color(color(INK_MUTED))
                 .child(title);
+            if kind == ListEmptyKind::NoMatches && !scanning {
+                block = block.child(
+                    kit::chip("search-below", "Szukaj w podfolderach", true)
+                        .on_click(cx.listener(|v, _, _, cx| v.search_files(cx))),
+                );
+            }
             if kind == ListEmptyKind::NoMatches {
                 block = block.child(action_button(
                     cx,
@@ -2494,6 +2609,7 @@ impl AppView {
         };
 
         let first_paint = self.first_paint.clone();
+        let final_paint = self.model.settled().then(|| self.final_paint.clone());
         let spotlight = self.spotlight.clone();
         let paint_cache = Rc::clone(&cache);
         let hovered_tile = self.hover_tile;
@@ -2553,6 +2669,11 @@ impl AppView {
                     }
                     if first_paint.get().is_none() {
                         first_paint.set(Some(std::time::Instant::now()));
+                    }
+                    if let Some(done) = &final_paint
+                        && done.get().is_none()
+                    {
+                        done.set(Some(std::time::Instant::now()));
                     }
                     if paint_tile.id == TileId::Other {
                         window.paint_quad(fill(quad_bounds, base.other_pattern));
@@ -2757,9 +2878,6 @@ impl AppView {
                     tile_measure(&meta.size_text, meta.share_tenths)
                 );
                 let lines = match self.metadata.get(id) {
-                    Some(info) if meta.is_dir => {
-                        info.lines.iter().take(3).map(String::as_str).collect()
-                    }
                     Some(info) if !info.summary.is_empty() => vec![info.summary.as_str()],
                     Some(_) => vec!["Brak dodatkowych danych"],
                     None => vec!["Pobieranie danych…"],
@@ -2892,259 +3010,6 @@ impl AppView {
                 _task: task,
             });
         }
-    }
-
-    fn render_details(
-        &self,
-        width: f32,
-        cx: &mut Context<Self>,
-        details: Option<&Details>,
-        can_explore: bool,
-    ) -> AnyElement {
-        let focused = self.model.focus() == Focus::Details;
-        let title = div()
-            .flex()
-            .items_center()
-            .h(px(20.))
-            .px(px(4.))
-            .text_size(px(12.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(color(INK))
-            .when(focused, |el| el.bg(color(ROW_ACTIVE)))
-            .child(if focused {
-                "▸ Szczegóły"
-            } else {
-                "Szczegóły"
-            });
-        let panel = div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .w(px(width))
-            .h_full()
-            .min_h_0()
-            .bg(color(PANEL))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .h(px(LIST_HEADER_HEIGHT))
-                    .px(px(8.))
-                    .border_b_1()
-                    .border_color(color(LINE))
-                    .child(title)
-                    .child(action_button(
-                        cx,
-                        "btn-hide-details",
-                        "Ukryj",
-                        "Ukryj panel szczegółów",
-                        ButtonState::new(ButtonKind::GhostSmall),
-                        |model| model.toggle_details(),
-                    )),
-            );
-        let mut content = div()
-            .id("details-content")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(10.))
-            .py(px(8.))
-            .gap(px(7.));
-        let Some(details) = details else {
-            return panel
-                .child(
-                    content.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(color(INK_MUTED))
-                            .child("Brak danych."),
-                    ),
-                )
-                .into_any_element();
-        };
-        let (path_text, _) = self.selection_texts(details);
-        let text = self.details_text(details);
-        let mut kind_line = div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .text_size(px(12.))
-            .text_color(color(INK_MUTED))
-            .child(text.kind);
-        if let Some(extension) = &text.extension {
-            kind_line = kind_line.child(extension_badge(extension, text.fill));
-        }
-        content = content
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color(INK))
-                    .whitespace_normal()
-                    .child(text.name.clone()),
-            )
-            .child(kind_line)
-            .child(
-                div()
-                    .font_family(MONO)
-                    .text_size(px(12.5))
-                    .text_color(color(INK_MUTED))
-                    .whitespace_normal()
-                    .child(path_text),
-            );
-
-        let mut size_section = div().flex().flex_col().gap(px(2.)).child(
-            div()
-                .text_size(px(12.))
-                .text_color(color(INK_DIM))
-                .child("Rozmiar"),
-        );
-        match details.size {
-            SizeState::Known(_) => {
-                size_section = size_section.child(
-                    div()
-                        .font_family(MONO)
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(INK))
-                        .child(text.known_size.clone().unwrap_or_default()),
-                );
-            }
-            SizeState::Unknown => {
-                let text = match details.subject {
-                    DetailsSubject::Node(id) => self.model.node_size_text(id),
-                    DetailsSubject::Issue(_) => String::new(),
-                };
-                let text = if text.is_empty() {
-                    "Rozmiar nieznany".to_string()
-                } else {
-                    text
-                };
-                size_section = size_section.child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(color(INK_SOFT))
-                        .child(text),
-                );
-            }
-            SizeState::Overflow => {
-                let text = match details.subject {
-                    DetailsSubject::Node(id) => self.model.node_size_text(id),
-                    DetailsSubject::Issue(_) => String::new(),
-                };
-                let text = if text.is_empty() {
-                    "Rozmiar przekracza zakres".to_string()
-                } else {
-                    text
-                };
-                size_section = size_section.child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(color(INK_SOFT))
-                        .child(text),
-                );
-            }
-        }
-        content = content.child(size_section);
-        if let DetailsSubject::Node(id) = details.subject {
-            if let Some(info) = self.metadata.get(id) {
-                for line in &info.lines {
-                    content = content.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(color(INK_SOFT))
-                            .whitespace_normal()
-                            .child(SharedString::new(line)),
-                    );
-                }
-            } else {
-                content = content.child(if self.model.is_scanning() {
-                    "Metadane po skanowaniu"
-                } else {
-                    "Odczyt metadanych…"
-                });
-            }
-        }
-        if let Some(reason_line) = &text.reason_line {
-            content = content.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(color(INK_MUTED))
-                    .whitespace_normal()
-                    .child(reason_line.clone()),
-            );
-        }
-        if let Some(share_line) = &text.share_line {
-            content = content.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(color(INK_MUTED))
-                    .child(share_line.clone()),
-            );
-        }
-
-        let file_subject = match details.subject {
-            DetailsSubject::Node(id) if !details.is_dir => Some(id),
-            _ => None,
-        };
-        let explorer_enabled = can_explore;
-        let explorer_kind = if file_subject.is_some() {
-            ButtonKind::Secondary
-        } else {
-            ButtonKind::Primary
-        };
-        let mut buttons = div().flex().flex_col().gap(px(6.)).flex_none();
-        if let Some(id) = file_subject {
-            buttons = buttons.child(
-                action_button(
-                    cx,
-                    "btn-open-file",
-                    "Otwórz plik",
-                    text.open_file_aria.clone().unwrap_or_default(),
-                    ButtonState::new(ButtonKind::Primary),
-                    move |model| {
-                        model.open_file(id);
-                    },
-                )
-                .w_full(),
-            );
-        }
-        buttons = buttons.child(
-            action_button(
-                cx,
-                "btn-show-explorer",
-                "Pokaż w Eksploratorze",
-                "Pokaż w Eksploratorze",
-                ButtonState::new(explorer_kind).enabled(explorer_enabled),
-                |model| {
-                    model.show_in_explorer();
-                },
-            )
-            .w_full(),
-        );
-        if let DetailsSubject::Node(id) = details.subject
-            && details.is_dir
-            && self.model.folder() != Some(id)
-        {
-            buttons = buttons.child(
-                action_button(
-                    cx,
-                    "btn-open-folder",
-                    "Otwórz folder",
-                    text.open_folder_aria.clone().unwrap_or_default(),
-                    ButtonState::new(ButtonKind::Secondary),
-                    move |model| {
-                        model.open_folder(id);
-                    },
-                )
-                .w_full(),
-            );
-        }
-        panel.child(content.child(buttons)).into_any_element()
     }
 
     fn render_issues(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3330,19 +3195,21 @@ impl AppView {
             .text_size(px(12.))
             .child(div().flex_1().min_w_0().truncate().child(path))
             .child(div().flex_none().text_color(color(INK_MUTED)).child(info))
-            .child(
-                action_button(
-                    cx,
-                    "quick-recycle",
-                    "Do Kosza…",
-                    "Przenieś zaznaczenie do Kosza po potwierdzeniu (Delete)",
-                    ButtonState::new(ButtonKind::Ghost).enabled(can_recycle),
-                    |_| {},
+            .when(!self.model.details_open(), |bar| {
+                bar.child(
+                    action_button(
+                        cx,
+                        "quick-recycle",
+                        "Do Kosza…",
+                        "Przenieś zaznaczenie do Kosza po potwierdzeniu (Delete)",
+                        ButtonState::new(ButtonKind::Ghost).enabled(can_recycle),
+                        |_| {},
+                    )
+                    .when(can_recycle, |el| {
+                        el.on_click(cx.listener(|v, _, _, cx| v.run(Command::Recycle, cx)))
+                    }),
                 )
-                .when(can_recycle, |el| {
-                    el.on_click(cx.listener(|v, _, _, cx| v.run(Command::Recycle, cx)))
-                }),
-            )
+            })
             .child(action_button(
                 cx,
                 "zoom-folder",
@@ -3447,7 +3314,7 @@ impl AppView {
                     .text_color(color(INK_MUTED))
                     .child(texts.directories.clone()),
             )
-            .child(div().text_color(color(INK_DIM)).child("katalogów"));
+            .child(div().text_color(color(INK_DIM)).child("folderów"));
         let mut bar = div()
             .flex()
             .flex_none()
@@ -3530,6 +3397,10 @@ impl AppView {
                     },
                 ),
         )
+        .children(
+            self.free_space()
+                .map(|text| div().flex_none().text_color(color(INK_DIM)).child(text)),
+        )
         .child(counts)
         .into_any_element()
     }
@@ -3543,12 +3414,12 @@ impl Render for AppView {
         }) {
             self.report = None;
         }
-        self.follow_structure();
-        self.await_view(cx);
+        self.follow_structure(cx);
         if self.paint_generation != self.model.scan_generation() {
             self.spotlight = None;
             self.paint_generation = self.model.scan_generation();
             self.first_paint = Rc::new(Cell::new(None));
+            self.final_paint = Rc::new(Cell::new(None));
             // A click can arrive just after the idle timer started. Wake the
             // first frames separately, then leave ordinary refresh throttled.
             if let Some(id) = self.paint_generation {
@@ -3604,20 +3475,27 @@ impl Render for AppView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, _window, cx| {
                 view.on_key_down(event, cx);
+            }))
+            .on_drop(cx.listener(|view, paths: &gpui::ExternalPaths, _, cx| {
+                view.scan_dropped(paths.paths(), cx);
             }));
         if self.source_visible() {
             root = root.child(self.render_top_bar(cx));
         }
-        root = root.child(self.render_toolbar(cx));
+        let start = self.model.scan_generation().is_none();
+        let narrow = window.viewport_size().width < px(NARROW);
+        if !start {
+            root = root.child(self.render_toolbar(narrow, cx));
+        }
         if self.pins_visible() {
             root = root.child(self.pin_bar(cx));
         }
         if self.report.is_none() && self.filters_visible() {
-            root = root.child(self.render_filter_bar(cx));
+            root = root.child(self.render_filter_bar(narrow, cx));
         }
         root = root
             .child(self.render_main(frame, window, cx, details.as_ref(), can_explore))
-            .when(self.report.is_none(), |root| {
+            .when(self.report.is_none() && !start, |root| {
                 // The bar acts on the list, which a report hides.
                 root.child(self.render_selection(cx, details.as_ref(), can_explore))
             });
@@ -3730,6 +3608,12 @@ fn action_button(
                     .hover(|style| style.bg(color(BUTTON_HOVER)));
             }
         }
+        ButtonKind::Primary if !state.enabled => {
+            element = element
+                .bg(color(BUTTON))
+                .text_color(color(INK))
+                .border_color(color(LINE_STRONG));
+        }
         ButtonKind::Primary => {
             element = element
                 .bg(color(INK))
@@ -3788,7 +3672,11 @@ fn action_button(
 }
 
 /// Button that opens a menu at the pointer.
-fn menu_button(id: &'static str, label: &'static str, hint: &'static str) -> Stateful<Div> {
+fn menu_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    hint: &'static str,
+) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
@@ -3804,18 +3692,17 @@ fn menu_button(id: &'static str, label: &'static str, hint: &'static str) -> Sta
         .text_size(px(12.))
         .text_color(color(INK_MUTED))
         .hover(|el| el.bg(color(BUTTON_HOVER)).text_color(color(INK)))
-        .child(label)
+        .child(label.into())
 }
 
-fn segment_button(
-    cx: &mut Context<AppView>,
+/// One of the views to switch between.
+fn segment_look(
     id: &'static str,
     label: &'static str,
     aria: &'static str,
     active: bool,
-    action: impl Fn(&mut AppModel) + 'static,
 ) -> Stateful<Div> {
-    let mut element = div()
+    let element = div()
         .id(id)
         .role(Role::Tab)
         .aria_label(SharedString::new_static(aria))
@@ -3832,37 +3719,34 @@ fn segment_button(
         .text_size(px(12.))
         .child(label);
     if active {
-        element = element
+        element
             .bg(color(ROW_ACTIVE))
             .border_color(color(LINK))
             .text_color(color(INK))
-            .font_weight(FontWeight::MEDIUM);
+            .font_weight(FontWeight::MEDIUM)
     } else {
-        element = element
+        element
             .bg(transparent_black())
             .border_color(transparent_black())
             .text_color(color(INK_MUTED))
             .cursor_pointer()
-            .hover(|style| style.bg(color(HOVER)).text_color(color(INK)));
+            .hover(|style| style.bg(color(HOVER)).text_color(color(INK)))
     }
-    element.on_click(cx.listener(move |view, _, _, cx| {
+}
+
+fn segment_button(
+    cx: &mut Context<AppView>,
+    id: &'static str,
+    label: &'static str,
+    aria: &'static str,
+    active: bool,
+    action: impl Fn(&mut AppModel) + 'static,
+) -> Stateful<Div> {
+    segment_look(id, label, aria, active).on_click(cx.listener(move |view, _, _, cx| {
         view.report = None;
         action(&mut view.model);
         cx.notify();
     }))
-}
-
-fn field_caption(label: &'static str, focused: bool) -> &'static str {
-    if !focused {
-        return label;
-    }
-    match label {
-        "Źródło" => "▸ Źródło",
-        "Nazwa" => "▸ Nazwa",
-        "Rozszerzenie" => "▸ Rozszerzenie",
-        "Rozmiar" => "▸ Rozmiar",
-        _ => label,
-    }
 }
 
 fn text_field(cx: &mut Context<AppView>, spec: FieldSpec) -> AnyElement {
@@ -3875,7 +3759,6 @@ fn text_field(cx: &mut Context<AppView>, spec: FieldSpec) -> AnyElement {
         focused,
         width,
     } = spec;
-    let caption = field_caption(label, focused);
     let display = if value.is_empty() {
         div()
             .text_color(color(INK_DIM))
@@ -3927,7 +3810,7 @@ fn text_field(cx: &mut Context<AppView>, spec: FieldSpec) -> AnyElement {
             .flex_none()
             .text_size(px(12.5))
             .text_color(color(INK_DIM))
-            .child(caption),
+            .child(label),
     )
     .child(input)
     .into_any_element()
@@ -3938,21 +3821,11 @@ fn text_field(cx: &mut Context<AppView>, spec: FieldSpec) -> AnyElement {
 /// extension get the same category fill as their map tile.
 fn row_badge<'a>(name: &str, is_dir: bool, extension: Option<&'a str>) -> (&'a str, Option<u32>) {
     if is_dir {
-        ("Katalog", None)
+        ("Folder", None)
     } else if let Some(extension) = extension {
         (extension, Some(tile_fill(false, false, 0, name)))
     } else {
         ("Plik", None)
-    }
-}
-
-/// Details-panel kind line: ("Katalog", None) for directories,
-/// ("Plik", Some(EXT)) for files with an extension, ("Plik", None) otherwise.
-fn details_kind_badge(name: &str, is_dir: bool) -> (String, Option<String>) {
-    if is_dir {
-        ("Katalog".to_string(), None)
-    } else {
-        ("Plik".to_string(), normalized_extension(name))
     }
 }
 
@@ -3968,22 +3841,6 @@ fn badge_text(ext: &str) -> SharedString {
     }
 }
 
-fn extension_badge(label: &str, fill: u32) -> Div {
-    div()
-        .flex_none()
-        .max_w(px(60.))
-        .font_family(MONO)
-        .text_size(px(11.5))
-        .text_color(color(INK))
-        .bg(color(fill))
-        .rounded(px(3.))
-        .px(px(5.))
-        .py(px(1.))
-        .overflow_hidden()
-        .truncate()
-        .child(badge_text(label))
-}
-
 fn row_aria(
     selected: bool,
     is_dir: bool,
@@ -3997,7 +3854,7 @@ fn row_aria(
         aria.push_str("▸ ");
     }
     if is_dir {
-        aria.push_str("Katalog");
+        aria.push_str("Folder");
     } else if let Some(extension) = extension {
         aria.push_str("Plik ");
         aria.push_str(extension);
@@ -4147,11 +4004,9 @@ fn row_element(
                 .w(px(KIND_WIDTH))
                 .overflow_hidden()
                 .child(match badge_fill {
-                    Some(fill) => extension_badge(badge_label, fill),
-                    None => div()
-                        .text_size(px(12.))
-                        .text_color(color(INK_DIM))
-                        .child(SharedString::new(badge_label)),
+                    Some(_) => kit::type_badge(badge_label, KIND_WIDTH),
+                    None if is_dir => kit::folder_icon(17.),
+                    None => kit::file_icon(14., tile_fill(false, false, 0, &row.name)),
                 }),
         );
     }
@@ -4191,13 +4046,7 @@ fn row_element(
                 .items_center()
                 .justify_between()
                 .w(px(SHARE_WIDTH))
-                .child(
-                    div()
-                        .w(px(44.))
-                        .h(px(6.))
-                        .bg(color(LINE))
-                        .child(div().h_full().w(px(fill)).bg(color(LINK))),
-                )
+                .child(kit::meter(fill / 44., 6., LINK).w(px(44.)))
                 .child(panels::number(percent, 48.)),
         );
     }
@@ -4398,6 +4247,15 @@ fn darken(fill: u32, step: u32) -> u32 {
         let channel = (fill >> shift) & 0xFF;
         let part = (step >> shift) & 0xFF;
         out | (channel.saturating_sub(part) << shift)
+    })
+}
+
+/// Mixes `amount` of `other` into `fill`.
+fn blend(fill: u32, other: u32, amount: f32) -> u32 {
+    [16, 8, 0].into_iter().fold(0, |out, shift| {
+        let part = |c: u32| ((c >> shift) & 0xFF) as f32;
+        let mixed = part(fill) + (part(other) - part(fill)) * amount;
+        out | ((mixed.round() as u32) << shift)
     })
 }
 
@@ -4616,18 +4474,17 @@ fn build_map_base(model: &AppModel, snapshot: &NestedSnapshot, counts: bool) -> 
             _ => None,
         };
         let fill_u32 = if is_dir {
-            let tone = name
-                .bytes()
-                .rev()
-                .take(16)
-                .fold(0usize, |x, b| x.wrapping_mul(31).wrapping_add(b as usize))
-                % 5;
-            let base = if base_fill == FOLDER_FILL {
-                [FOLDER_FILL, 0x76513E, 0x805046, 0x756039, 0x785339][tone]
+            // An open folder is only a frame around its content, so the
+            // files carry the colour. A closed one keeps the folder colour.
+            if expanded {
+                blend(
+                    base_fill,
+                    CANVAS,
+                    0.62 + 0.05 * f32::from(tile.depth.min(4)),
+                )
             } else {
-                darken(base_fill, tone as u32 * 0x030303)
-            };
-            darken(base, u32::from(tile.depth.min(3)) * 0x0B0906)
+                darken(base_fill, u32::from(tile.depth.min(3)) * 0x0B0906)
+            }
         } else if !is_other {
             // Subtle variations separate adjacent files even when their borders are culled.
             let shade = name
@@ -4768,11 +4625,6 @@ fn levels_text(levels: u8) -> String {
         "{levels} {}",
         if levels == 1 { "poziom" } else { "poziomy" }
     )
-}
-
-/// "Udział: 12,3% z dopasowanych" for the details panel.
-fn share_caption(share: Share) -> String {
-    format!("Udział: {:.1}% z dopasowanych", share.fraction() * 100.0).replace('.', ",")
 }
 
 /// Selection-bar size and share line: "1,5 KiB  ·  12,5%".
@@ -5562,17 +5414,13 @@ mod tests {
             row_badge("film. mp4", false, Some("MP4")).1,
             Some(FILL_VIDEO)
         );
-        assert_eq!(
-            details_kind_badge("raport.pdf", false),
-            ("Plik".to_string(), Some("PDF".to_string()))
-        );
     }
 
     #[test]
     fn row_aria_marks_selection_kind_and_unresolved() {
         assert_eq!(
             row_aria(true, true, "folder", None, "1,5 GiB", false),
-            "▸ Katalog folder 1,5 GiB"
+            "▸ Folder folder 1,5 GiB"
         );
         assert_eq!(
             row_aria(false, false, "a.bin", None, "12 B", false),
@@ -5590,11 +5438,8 @@ mod tests {
 
     #[test]
     fn row_badge_uses_category_color_for_extensions() {
-        assert_eq!(row_badge("folder", true, None), ("Katalog", None));
-        assert_eq!(
-            row_badge("folder.mp4", true, Some("MP4")),
-            ("Katalog", None)
-        );
+        assert_eq!(row_badge("folder", true, None), ("Folder", None));
+        assert_eq!(row_badge("folder.mp4", true, Some("MP4")), ("Folder", None));
         assert_eq!(
             row_badge("film.mp4", false, Some("MP4")),
             ("MP4", Some(FILL_VIDEO))
@@ -5608,16 +5453,6 @@ mod tests {
             ("ZIP", Some(FILL_ARCHIVE))
         );
         assert_eq!(row_badge("unknown", false, None), ("Plik", None));
-    }
-
-    #[test]
-    fn field_caption_marks_only_focused_known_labels() {
-        assert_eq!(field_caption("Nazwa", false), "Nazwa");
-        assert_eq!(field_caption("Nazwa", true), "▸ Nazwa");
-        assert_eq!(field_caption("Źródło", true), "▸ Źródło");
-        assert_eq!(field_caption("Rozszerzenie", true), "▸ Rozszerzenie");
-        assert_eq!(field_caption("Rozmiar", true), "▸ Rozmiar");
-        assert_eq!(field_caption("Inne", true), "Inne");
     }
 
     #[test]
@@ -5659,13 +5494,6 @@ mod tests {
             "1,5 KiB  ·  12,5%"
         );
         assert_eq!(selection_info_text(SizeState::Unknown, None), "");
-        assert_eq!(
-            share_caption(Share {
-                numerator: 123,
-                denominator: 1000
-            }),
-            "Udział: 12,3% z dopasowanych"
-        );
     }
 
     #[test]
@@ -5682,7 +5510,7 @@ mod tests {
             show_result_detail: false,
             detail: "C:\\".to_string(),
             files: 18_204,
-            directories: 1_002,
+            directories: 1_003,
             bytes_text: "1 B".to_string(),
             can_cancel: true,
             can_start: false,
@@ -5714,34 +5542,10 @@ mod tests {
             extension: None,
         };
         let base = row_aria_for_row(&row, false);
-        assert_eq!(base, "Katalog folder 1,5 GiB");
+        assert_eq!(base, "Folder folder 1,5 GiB");
         assert_eq!(
             row_aria_selected(&SharedString::from(base)).as_str(),
             row_aria_for_row(&row, true)
-        );
-    }
-
-    #[test]
-    fn details_kind_badge_shows_extension_for_files() {
-        assert_eq!(
-            details_kind_badge("raport.pdf", false),
-            ("Plik".to_string(), Some("PDF".to_string()))
-        );
-        assert_eq!(
-            details_kind_badge("folder", true),
-            ("Katalog".to_string(), None)
-        );
-        assert_eq!(
-            details_kind_badge("folder.pdf", true),
-            ("Katalog".to_string(), None)
-        );
-        assert_eq!(
-            details_kind_badge("Makefile", false),
-            ("Plik".to_string(), None)
-        );
-        assert_eq!(
-            details_kind_badge("dokument.abcdefghi", false),
-            ("Plik".to_string(), Some("ABCDEFGHI".to_string()))
         );
     }
 }

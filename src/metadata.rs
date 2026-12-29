@@ -1,6 +1,6 @@
 //! Metadata sampled on demand. No file data or directory enumeration here.
 use crate::{
-    app::format_bytes,
+    app::{format_bytes, format_count},
     scan::{ScanId, SharedData},
     tree::NodeId,
     windows::metadata_handle,
@@ -26,9 +26,51 @@ use windows_sys::{
     },
 };
 
+/// One value of the details panel. The panel fixes the order and the labels,
+/// so every entry of a kind shows the same rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fact {
+    Allocated,
+    Average,
+    Files,
+    Folders,
+    EmptyFiles,
+    Newest,
+    Created,
+    Modified,
+    Accessed,
+    Changed,
+    Attributes,
+    AttributeBits,
+    HardLinks,
+    Reparse,
+    ExtraAttributes,
+    Volume,
+    FileId,
+}
+
+#[derive(Default)]
 pub struct Info {
+    /// One line for the status bar and the map popup.
     pub summary: String,
-    pub lines: Vec<String>,
+    facts: Vec<(Fact, String)>,
+    /// The entry could not be opened, so only scan data is present.
+    pub unavailable: bool,
+}
+
+impl Info {
+    pub fn fact(&self, fact: Fact) -> Option<&str> {
+        self.facts
+            .iter()
+            .find(|(f, _)| *f == fact)
+            .map(|(_, text)| text.as_str())
+    }
+    /// Keeps the first value, which comes from the scan.
+    fn set(&mut self, fact: Fact, text: String) {
+        if self.fact(fact).is_none() {
+            self.facts.push((fact, text));
+        }
+    }
 }
 
 /// Maximum number of inspected nodes kept in [`Cache`].
@@ -59,8 +101,8 @@ impl Cache {
             .map(|node| {
                 let i = &node.info;
                 i.summary.capacity()
-                    + i.lines.capacity() * size_of::<String>()
-                    + i.lines.iter().map(String::capacity).sum::<usize>()
+                    + i.facts.capacity() * size_of::<(Fact, String)>()
+                    + i.facts.iter().map(|f| f.1.capacity()).sum::<usize>()
             })
             .sum::<usize>();
         let entries = self.entries.capacity() * size_of::<(NodeId, CacheNode)>();
@@ -222,12 +264,70 @@ fn attributes(bits: u32) -> String {
             "pobieranie przy odczycie",
         ),
     ];
-    let list = labels
+    labels
         .iter()
+        .filter(|(flag, _)| *flag != FILE_ATTRIBUTE_DIRECTORY)
         .filter_map(|(flag, s)| (bits & flag != 0).then_some(*s))
         .collect::<Vec<_>>()
-        .join(", ");
-    format!("Atrybuty {bits:#010X} · {list}")
+        .join(", ")
+}
+
+fn set_attributes(info: &mut Info, bits: u32) {
+    let text = attributes(bits);
+    info.set(
+        Fact::Attributes,
+        if text.is_empty() {
+            "brak szczególnych".into()
+        } else {
+            text
+        },
+    );
+    info.set(Fact::AttributeBits, format!("{bits:#010X}"));
+}
+
+/// Values known from the scan alone. Reads no disk, so the panel can show them
+/// at once, before the rest arrives.
+pub fn scanned(tree: &crate::tree::Tree, id: NodeId) -> Info {
+    let mut info = Info::default();
+    if !tree.contains(id) {
+        return info;
+    }
+    if let Some(stats) = tree.dir_stats(id) {
+        info.summary = format!(
+            "{} plików, {} folderów{}",
+            format_count(stats.files),
+            format_count(stats.folders),
+            if tree.total(id).incomplete {
+                " (niepełne)"
+            } else {
+                ""
+            }
+        );
+        info.set(Fact::Files, format_count(stats.files));
+        info.set(Fact::Folders, format_count(stats.folders));
+        info.set(Fact::EmptyFiles, format_count(stats.empty_files));
+        if stats.unallocated == 0 {
+            info.set(Fact::Allocated, format_bytes(stats.allocated.into()));
+        }
+        if let Some(avg) = stats.bytes.checked_div(u128::from(stats.known_files)) {
+            info.set(Fact::Average, format_bytes(avg));
+        }
+        if stats.newest != 0 {
+            info.set(Fact::Newest, stamp(stats.newest));
+        }
+    } else {
+        if let Some(bytes) = tree.allocated(id) {
+            info.set(Fact::Allocated, format_bytes(bytes.into()));
+        }
+        if let Some(time) = tree.modified(id).filter(|&time| time != 0) {
+            info.set(Fact::Modified, stamp(time));
+        }
+    }
+    let bits = tree.attributes(id);
+    if bits != 0 {
+        set_attributes(&mut info, bits);
+    }
+    info
 }
 
 fn query(path: &Path, dir: bool, info: &mut Info) -> std::io::Result<()> {
@@ -250,48 +350,38 @@ fn query(path: &Path, dir: bool, info: &mut Info) -> std::io::Result<()> {
                 .then_some(value)
         }};
     }
-    let need_attrs = info.lines.is_empty();
-    if let Some(b) = read_info!(FileBasicInfo, FILE_BASIC_INFO) {
-        let modified = date(b.LastWriteTime);
-        info.summary = format!("Zapis {modified}");
-        info.lines.extend([
-            format!("Utworzono {}", date(b.CreationTime)),
-            format!("Zapis {modified}"),
-            format!("Dostęp {}", date(b.LastAccessTime)),
-            format!("Zmiana {}", date(b.ChangeTime)),
-        ]);
-        if need_attrs {
-            info.lines.push(attributes(b.FileAttributes));
+    let minute = |t: i64| {
+        let mut text = date(t);
+        if text.len() == 19 {
+            text.truncate(16);
         }
+        text
+    };
+    if let Some(b) = read_info!(FileBasicInfo, FILE_BASIC_INFO) {
+        info.set(Fact::Created, minute(b.CreationTime));
+        info.set(Fact::Modified, minute(b.LastWriteTime));
+        info.set(Fact::Accessed, minute(b.LastAccessTime));
+        info.set(Fact::Changed, date(b.ChangeTime));
+        set_attributes(info, b.FileAttributes);
     }
     if let Some(s) = read_info!(FileStandardInfo, FILE_STANDARD_INFO)
         && !dir
         && !s.Directory
     {
         if let Ok(bytes) = u64::try_from(s.AllocationSize) {
-            let size = format!("Przydzielono {}", format_bytes(u128::from(bytes)));
-            info.summary = format!("{size} · {}", info.summary);
-            info.lines.push(size);
-            info.lines.push(format!(
-                "Przydział − rozmiar {:+} B",
-                i128::from(bytes) - i128::from(s.EndOfFile)
-            ));
+            info.set(Fact::Allocated, format_bytes(u128::from(bytes)));
         }
-        info.lines
-            .push(format!("Dowiązania twarde {}", s.NumberOfLinks));
+        info.set(Fact::HardLinks, format_count(s.NumberOfLinks.into()));
     }
     if let Some(t) = read_info!(FileAttributeTagInfo, FILE_ATTRIBUTE_TAG_INFO)
         && t.ReparseTag != 0
     {
-        info.lines
-            .push(format!("Tag reparse {:#010X}", t.ReparseTag));
+        info.set(Fact::Reparse, format!("{:#010X}", t.ReparseTag));
     }
     if let Some(i) = read_info!(FileIdInfo, FILE_ID_INFO) {
-        info.lines
-            .push(format!("Wolumin {:016X}", i.VolumeSerialNumber));
+        info.set(Fact::Volume, format!("{:016X}", i.VolumeSerialNumber));
         let id = u128::from_le_bytes(i.FileId.Identifier);
-        info.lines
-            .push(format!("ID {:016X} {:016X}", id >> 64, id as u64));
+        info.set(Fact::FileId, format!("{id:X}"));
     }
     let mut ea = FILE_EA_INFORMATION::default();
     let mut io = IO_STATUS_BLOCK::default();
@@ -306,63 +396,33 @@ fn query(path: &Path, dir: bool, info: &mut Info) -> std::io::Result<()> {
         )
     } == 0
     {
-        info.lines
-            .push(format!("Rozszerzone atrybuty {} B", ea.EaSize));
+        info.set(Fact::ExtraAttributes, format_bytes(ea.EaSize.into()));
     }
     Ok(())
 }
 
 pub fn inspect(data: &SharedData, root: &Path, id: NodeId, cancel: &AtomicBool) -> Option<Info> {
-    let (path, dir, bits, partial, stats) = {
+    let (path, dir, mut info) = {
         let d = data.read().ok()?;
         let t = &d.tree;
         if !t.contains(id) {
             return None;
         }
-        (
-            t.path(id, root),
-            t.is_dir(id),
-            t.attributes(id),
-            t.total(id).incomplete,
-            t.dir_stats(id),
-        )
+        (t.path(id, root), t.is_dir(id), scanned(t, id))
     };
-    let mut info = Info {
-        summary: String::new(),
-        lines: Vec::new(),
-    };
-    if bits != 0 {
-        info.lines.push(attributes(bits));
-    }
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
     if !path.as_os_str().is_empty() && query(&path, dir, &mut info).is_err() {
-        info.summary = "Metadane niedostępne".into();
-        info.lines.push(info.summary.clone());
+        info.unavailable = true;
     }
-    if dir {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        let stats = stats.unwrap_or_default();
-        let suffix = if partial { " · niepełne" } else { "" };
-        info.summary = format!("Pliki {} · foldery {}{suffix}", stats.files, stats.folders);
-        info.lines.insert(0, info.summary.clone());
-        info.lines
-            .insert(1, format!("Puste pliki {}", stats.empty_files));
-        if stats.files > 0 {
-            if stats.unallocated == 0 {
-                let size = format_bytes(u128::from(stats.allocated));
-                info.lines.insert(2, format!("Na dysku {size}"));
-            }
-            info.lines
-                .insert(2, format!("Najnowsza zmiana pliku {}", stamp(stats.newest)));
-        }
-        if let Some(avg) = stats.bytes.checked_div(u128::from(stats.known_files)) {
-            info.lines
-                .insert(2, format!("Średni plik {}", format_bytes(avg)));
-        }
+    if !dir {
+        info.summary = match (info.fact(Fact::Allocated), info.fact(Fact::Modified)) {
+            (Some(size), Some(time)) => format!("na dysku {size}, zmieniony {time}"),
+            (Some(size), None) => format!("na dysku {size}"),
+            (None, Some(time)) => format!("zmieniony {time}"),
+            (None, None) => String::new(),
+        };
     }
     Some(info)
 }
@@ -374,7 +434,7 @@ mod tests {
     fn info(summary: &str) -> Info {
         Info {
             summary: summary.into(),
-            lines: Vec::new(),
+            ..Info::default()
         }
     }
 
@@ -480,10 +540,11 @@ mod tests {
         ));
         let cancel = AtomicBool::new(false);
         let info = inspect(&data, &root, dir, &cancel).unwrap();
-        assert_eq!(info.summary, format!("Pliki {count} · foldery 0"));
-        assert_eq!(info.lines[0], info.summary);
-        assert_eq!(info.lines[1], "Puste pliki 0");
-        assert!(info.lines[2].starts_with("Średni plik "));
+        let files = format_count(count as u64);
+        assert_eq!(info.summary, format!("{files} plików, 0 folderów"));
+        assert_eq!(info.fact(Fact::Files), Some(files.as_str()));
+        assert_eq!(info.fact(Fact::EmptyFiles), Some("0"));
+        assert!(info.unavailable && info.fact(Fact::Average).is_some());
         cancel.store(true, Ordering::Relaxed);
         assert!(inspect(&data, &root, dir, &cancel).is_none());
     }
@@ -511,20 +572,14 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         let info = inspect(&data, &root, dir, &cancel).unwrap();
-        assert_eq!(info.summary, "Pliki 4 · foldery 1 · niepełne");
-        assert_eq!(info.lines[0], info.summary);
-        assert_eq!(info.lines[1], "Puste pliki 1");
-        assert_eq!(
-            info.lines[2],
-            format!("Średni plik {}", crate::app::format_bytes(5))
-        );
+        assert_eq!(info.summary, "4 plików, 1 folderów (niepełne)");
+        assert_eq!(info.fact(Fact::Folders), Some("1"));
+        assert_eq!(info.fact(Fact::EmptyFiles), Some("1"));
+        assert_eq!(info.fact(Fact::Average), Some(format_bytes(5).as_str()));
 
         let info = inspect(&data, &root, sub, &cancel).unwrap();
-        assert_eq!(info.summary, "Pliki 1 · foldery 0");
-        assert_eq!(info.lines[1], "Puste pliki 0");
-        assert_eq!(
-            info.lines[2],
-            format!("Średni plik {}", crate::app::format_bytes(10))
-        );
+        assert_eq!(info.fact(Fact::Files), Some("1"));
+        assert_eq!(info.fact(Fact::EmptyFiles), Some("0"));
+        assert_eq!(info.fact(Fact::Average), Some(format_bytes(10).as_str()));
     }
 }

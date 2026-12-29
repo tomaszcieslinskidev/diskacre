@@ -130,8 +130,8 @@ fn every_view_and_panel_renders(cx: &mut TestAppContext) {
     frame(&view, cx);
     view.update(cx, |v, cx| {
         v.close_overlay();
-        v.record_scan();
-        v.record_scan();
+        v.record_scan(cx);
+        v.record_scan(cx);
         assert_eq!(v.settings.history.len(), 1);
         v.model.set_focus(Focus::FilterName);
         v.model
@@ -183,6 +183,86 @@ fn reports_and_duplicates_render_and_follow_removals(cx: &mut TestAppContext) {
         cx.notify();
     });
     frame(&view, cx);
+}
+
+#[gpui::test]
+fn types_renaming_and_stored_scans_work_together(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = sample("types");
+    let settings = Settings {
+        details_open: true,
+        ..Settings::default()
+    };
+    let (view, cx) = open(&dir.0, settings, cx);
+    cx.simulate_resize(size(px(1500.), px(900.)));
+    scan(&view, cx);
+    cx.simulate_keystrokes("ctrl-4");
+    frame(&view, cx);
+    view.update(cx, |v, cx| {
+        assert!(v.shows_types());
+        v.copy_report(cx);
+        // The neighbouring view opens instead of closing both.
+        v.toggle_report(cx);
+        assert!(v.report.is_some() && !v.shows_types());
+    });
+    let table = cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(
+        table.to_lowercase().contains("mkv") && table.contains("Wideo"),
+        "{table}"
+    );
+    frame(&view, cx);
+
+    let film = dir.0.join("alpha\\film.mkv");
+    let id = find(&view, cx, film.clone());
+    view.update(cx, |v, _| assert!(v.model.select_node(id)));
+    cx.simulate_keystrokes("f2");
+    view.update(cx, |v, _| {
+        assert!(matches!(&v.dialog, Some(commands::Dialog::Rename(r)) if r.name == "film.mkv"));
+    });
+    // Keys of the dialog type and never reach the window behind it.
+    cx.simulate_keystrokes("ctrl-backspace ctrl-backspace n o w y enter");
+    assert!(!film.exists() && dir.0.join("alpha\\nowy").exists());
+    frame(&view, cx);
+    view.update(cx, |v, _| {
+        assert_eq!(v.model.node_name(id).as_deref(), Some("nowy"));
+        assert!(
+            v.dialog.is_none() && v.report.is_some(),
+            "the report is built again"
+        );
+    });
+
+    let file = dir.0.join("wynik.adskan");
+    let before = view.update(cx, |v, _| {
+        let (data, base) = v.model.metadata_source().unwrap();
+        let (done, stop) = Default::default();
+        crate::archive::save(&data, &base, 1_700_000_000, &file, &done, &stop).unwrap();
+        let status = v.model.status_view();
+        v.open_scan(file.clone());
+        (status.files, status.directories, status.bytes_text.clone())
+    });
+    view.update(cx, |v, _| v.model.wait_for_scan());
+    cx.run_until_parked();
+    frame(&view, cx);
+    view.update(cx, |v, cx| {
+        let status = v.model.status_view();
+        assert!(status.detail.contains("Zapisany skan"), "{}", status.detail);
+        assert_eq!(
+            before,
+            (status.files, status.directories, status.bytes_text.clone())
+        );
+        assert_eq!(v.model.saved_time(), Some(1_700_000_000));
+        let id = v.model.find_path(&dir.0.join("alpha\\nowy")).unwrap();
+        v.ask_recycle(vec![id]);
+        assert!(matches!(&v.dialog, Some(commands::Dialog::Recycle(_))));
+        v.close_overlay();
+        let days = v.settings.history.len();
+        v.record_scan(cx);
+        assert_eq!(
+            v.settings.history.len(),
+            days,
+            "an opened scan is not a new one"
+        );
+    });
 }
 
 #[gpui::test]

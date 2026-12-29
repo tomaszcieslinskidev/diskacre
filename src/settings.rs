@@ -78,6 +78,8 @@ pub struct Settings {
     pub history: Vec<ScanRecord>,
 }
 
+/// Levels of folders drawn on the map at first.
+const DEFAULT_LEVELS: u8 = 5;
 pub const TREE_WIDTH: (f32, f32) = (160., 620.);
 pub const DETAILS_WIDTH: (f32, f32) = (220., 560.);
 pub const LIST_SHARE: (f32, f32) = (0.15, 0.85);
@@ -94,7 +96,7 @@ impl Default for Settings {
             details_width: 296.,
             list_share: 0.36,
             view: ViewMode::Split,
-            levels: 2,
+            levels: DEFAULT_LEVELS,
             by_allocation: false,
             tile_counts: false,
             order: RowOrder::default(),
@@ -192,12 +194,14 @@ impl Settings {
 
     /// Stores the filter under a label made of its own fields.
     pub fn save_filter(&mut self, draft: &FilterDraft) -> bool {
-        let label = [&draft.name, &draft.extension, &draft.min_bytes]
+        let age = age_label(draft.age).to_lowercase();
+        let age = if draft.age == 0 { String::new() } else { age };
+        let label = [&draft.name, &draft.extension, &draft.min_bytes, &age]
             .into_iter()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
-            .join(" · ");
+            .join(", ");
         if label.is_empty() || self.filters.iter().any(|f| f.draft == *draft) {
             return false;
         }
@@ -229,7 +233,7 @@ impl Settings {
 
     fn to_json(&self) -> Value {
         json!({
-            "version": 1,
+            "version": 2,
             "window": self.window,
             "maximized": self.maximized,
             "panels": {
@@ -260,6 +264,7 @@ impl Settings {
                 "name": f.draft.name,
                 "extension": f.draft.extension,
                 "size": f.draft.min_bytes,
+                "age": f.draft.age,
             })).collect::<Vec<_>>(),
             "history": self.history.iter().map(|r| json!({
                 "path": r.path,
@@ -324,7 +329,11 @@ impl Settings {
             view: named(&VIEWS, &v["view"]).unwrap_or(d.view),
             levels: v["levels"]
                 .as_u64()
-                .map_or(d.levels, |n| n.clamp(1, 4) as u8),
+                // The first version drew two levels, which left large maps empty.
+                .filter(|&n| !(n == 2 && v["version"] == 1))
+                .map_or(d.levels, |n| {
+                    n.clamp(1, crate::app::MAX_MAP_LEVELS.into()) as u8
+                }),
             by_allocation: flag(&v["by_allocation"], d.by_allocation),
             tile_counts: flag(&v["tile_counts"], d.tile_counts),
             order: RowOrder {
@@ -352,6 +361,9 @@ impl Settings {
                         name: text(&f["name"]),
                         extension: text(&f["extension"]),
                         min_bytes: text(&f["size"]),
+                        age: f["age"]
+                            .as_i64()
+                            .map_or(0, |n| n.clamp(-36_500, 36_500) as i32),
                     },
                 })
                 .filter(|f| !f.label.is_empty())
@@ -359,6 +371,28 @@ impl Settings {
                 .collect(),
             history,
         }
+    }
+}
+
+/// Choices of the date filter in days, see [`crate::filter::Filter::age`].
+pub const AGES: [(i32, &str); 10] = [
+    (0, "Dowolna data"),
+    (1, "Ostatnia doba"),
+    (7, "Ostatnie 7 dni"),
+    (30, "Ostatnie 30 dni"),
+    (365, "Ostatni rok"),
+    (-90, "Starsze niż 3 miesiące"),
+    (-182, "Starsze niż pół roku"),
+    (-365, "Starsze niż rok"),
+    (-730, "Starsze niż 2 lata"),
+    (-1826, "Starsze niż 5 lat"),
+];
+
+pub fn age_label(days: i32) -> String {
+    match AGES.iter().find(|(d, _)| *d == days) {
+        Some((_, label)) => (*label).to_owned(),
+        None if days > 0 => format!("Ostatnie {days} dni"),
+        None => format!("Starsze niż {} dni", days.unsigned_abs()),
     }
 }
 
@@ -448,12 +482,21 @@ mod tests {
             name: "*.tmp".into(),
             extension: String::new(),
             min_bytes: "1 MiB".into(),
+            age: -365,
         }));
         s.record(record("D:\\", u64::MAX, false));
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_old_default_of_map_levels_is_replaced() {
+        let levels = |text: &str| Settings::from_json(&serde_json::from_str(text).unwrap()).levels;
+        assert_eq!(levels(r#"{"version":1,"levels":2}"#), DEFAULT_LEVELS);
+        assert_eq!(levels(r#"{"version":1,"levels":3}"#), 3);
+        assert_eq!(levels(r#"{"version":2,"levels":2}"#), 2);
     }
 
     #[test]
@@ -472,7 +515,7 @@ mod tests {
         )
         .unwrap();
         let s = Settings::load(&dir);
-        assert_eq!((s.window, s.levels, s.view), (None, 4, ViewMode::Split));
+        assert_eq!((s.window, s.levels, s.view), (None, 8, ViewMode::Split));
         assert_eq!((s.tree_width, s.list_share), (TREE_WIDTH.0, LIST_SHARE.1));
         assert_eq!(s.details_width, Settings::default().details_width);
         assert_eq!(s.favorites, ["C:\\"]);

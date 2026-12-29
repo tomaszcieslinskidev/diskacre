@@ -416,6 +416,19 @@ impl Arena {
         unsafe { std::slice::from_raw_parts(self.names.at(start), len) }
     }
 
+    /// Stores text without a record and returns its position.
+    fn store_name(&self, name: &[u16]) -> Option<u32> {
+        let mut end = self.end();
+        let start = end.names.claim(name.len(), Slab::<u16, NAME_BITS>::BLOCK)?;
+        self.names.provide(start..start + name.len());
+        // SAFETY: the claimed units form one exclusive range inside a single
+        // provided block, and nothing refers to them yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(name.as_ptr(), self.names.at(start), name.len());
+        }
+        u32::try_from(start).ok()
+    }
+
     /// Reserves consecutive records and name units for one group of siblings.
     /// Returns `None` when the 32-bit ids or name offsets run out.
     pub(crate) fn claim(&self, count: usize, units: usize) -> Option<Claim<'_>> {
@@ -985,6 +998,36 @@ impl Tree {
         }
     }
 
+    /// Whether data at `id` itself is known to be missing.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn has_gap(&self, id: NodeId) -> bool {
+        self.nodes[id.index()].has(GAP)
+    }
+
+    /// Whether everything directly inside the folder was listed.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn is_sealed(&self, id: NodeId) -> bool {
+        self.nodes[id.index()].has(SEALED)
+    }
+
+    /// Gives an entry another name. The old text stays in the arena.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn rename(&mut self, id: NodeId, name: &[u16]) -> bool {
+        let Ok(len) = u16::try_from(name.len()) else {
+            return false;
+        };
+        if !self.contains(id) || id == self.root() || name.is_empty() {
+            return false;
+        }
+        let Some(start) = self.nodes.0.store_name(name) else {
+            return false;
+        };
+        let node = &mut self.nodes[id.index()];
+        node.name_start = start;
+        node.name_len = len;
+        true
+    }
+
     pub(crate) fn set_attributes(&mut self, id: NodeId, attributes: u32) {
         self.nodes[id.index()].attributes = attributes;
     }
@@ -1389,6 +1432,26 @@ mod tests {
             modified,
             space: Space::new(Some(allocated)),
         }
+    }
+
+    #[test]
+    fn a_renamed_entry_keeps_everything_but_its_name() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let dir = tree.add_dir(root, &[97]);
+        let file = tree.add_file_with(dir, &[98], Some(5000), meta(9, 8192));
+        tree.seal_dir(dir);
+        tree.seal_dir(root);
+        tree.finalize();
+        let long = vec![120u16; 255];
+        assert!(tree.rename(dir, &long) && tree.rename(file, &[0x17C]));
+        assert_eq!((tree.name(dir), tree.name(file)), (&long[..], &[0x17C][..]));
+        assert_eq!(tree.total(root).known_bytes, Some(5000));
+        assert_eq!(
+            (tree.modified(file), tree.allocated(file)),
+            (Some(9), Some(8192))
+        );
+        assert!(!tree.rename(root, &[97]) && !tree.rename(file, &[]));
     }
 
     #[test]

@@ -15,7 +15,7 @@ bench = false
 [features]
 gui = ["dep:gpui", "dep:gpui_platform", "dep:sha2"]
 # Renders every view in memory during tests, without opening a window.
-gui-test = ["gui", "gpui/test-support"]
+gui-test = ["gui", "gpui/test-support", "gpui_platform/test-support"]
 
 [target.'cfg(windows)'.dependencies]
 crossbeam-channel = "0.5"

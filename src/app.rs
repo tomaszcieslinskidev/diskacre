@@ -24,7 +24,7 @@ use crate::view::{
     self, Direct, Job, Map, MapRequest, Progress, RowKey, allocated_of, modified_of, node_weight,
 };
 
-pub const MAX_MAP_LEVELS: u8 = 4;
+pub const MAX_MAP_LEVELS: u8 = 8;
 const DEFAULT_MAP_LEVELS: u8 = 2;
 /// Minimum time between view rebuilds while a scan is still running.
 const VIEW_REFRESH_INTERVAL: Duration = Duration::from_millis(150);
@@ -563,6 +563,12 @@ impl AppModel {
         let root = std::path::absolute(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
         self.discard_result();
         let session = ScanSession::start_one(root.clone(), self.workers, mft);
+        self.adopt(session, root, SourceMode::Path);
+        true
+    }
+
+    /// Makes a new session current and forgets everything about the old one.
+    fn adopt(&mut self, session: ScanSession, root: PathBuf, mode: SourceMode) {
         let data = session.data();
         let generation = session.generation();
         let root_id = read_data(&data).tree.root();
@@ -590,9 +596,8 @@ impl AppModel {
         self.layout_cache.clear();
         self.issues_open = false;
         self.focus = Focus::Results;
-        self.source_mode = SourceMode::Path;
+        self.source_mode = mode;
         *self.issue_rows_cache.borrow_mut() = None;
-        true
     }
 
     /// Frees the previous result on another thread. Returning a gigabyte of
@@ -628,36 +633,73 @@ impl AppModel {
         }
         self.discard_result();
         let session = ScanSession::start_roots(roots.clone(), self.workers);
-        let data = session.data();
-        let generation = session.generation();
-        let root_id = read_data(&data).tree.root();
-        self.root = Some(PathBuf::new());
-        self.session = Some(session);
-        #[cfg(feature = "gui")]
-        if let Some(log) = &self.ram {
-            log.attach(&mut write_data(&data));
-        }
-        self.data = Some(data);
-        self.generation = Some(generation);
-        self.folder = Some(root_id);
-        self.selection = None;
-        self.selection_index = None;
-        self.clear_marks();
-        self.history_back.clear();
-        self.history_forward.clear();
-        self.message = None;
-        self.last_seen_revision = 0;
-        self.pinned_revision.set(0);
-        self.last_view_refresh = None;
-        self.view_filter_revision = self.filter_revision;
-        self.layout.clear();
-        self.layout_meta.clear();
-        self.layout_cache.clear();
-        self.issues_open = false;
-        self.focus = Focus::Results;
-        self.source_mode = SourceMode::Roots(roots);
-        *self.issue_rows_cache.borrow_mut() = None;
+        self.adopt(session, PathBuf::new(), SourceMode::Roots(roots));
         true
+    }
+
+    /// Opens a scan stored earlier. The header is read here, the entries in
+    /// the background.
+    #[cfg(feature = "gui")]
+    pub(crate) fn open_saved(&mut self, path: PathBuf) -> std::io::Result<()> {
+        if self.is_scanning() {
+            return Ok(());
+        }
+        let header = crate::archive::header(&path)?;
+        let mode = if header.root.as_os_str().is_empty() {
+            let roots = crate::windows::local_drives();
+            SourceMode::Roots(roots.into_iter().map(PathBuf::from).collect())
+        } else {
+            self.source_input = header.root.display().to_string();
+            SourceMode::Path
+        };
+        self.discard_result();
+        self.adopt(ScanSession::open_saved(path), header.root, mode);
+        Ok(())
+    }
+
+    /// When the shown result was scanned, if it comes from a file.
+    #[cfg(feature = "gui")]
+    pub(crate) fn saved_time(&self) -> Option<u32> {
+        read_data(self.data.as_ref()?).saved
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        read_data(self.data.as_ref()?).tree.parent(id)
+    }
+
+    /// Whether the path of an entry names exactly that entry. Volumes written
+    /// by other systems may hold names that Windows reads as a path.
+    #[cfg(feature = "gui")]
+    pub(crate) fn addressable(&self, id: NodeId) -> bool {
+        let Some(data) = &self.data else {
+            return false;
+        };
+        let tree = &read_data(data).tree;
+        let odd = |id| {
+            let special = ['\\', '/', ':'].map(|c| c as u16);
+            tree.name(id).iter().any(|unit| special.contains(unit))
+        };
+        std::iter::successors(Some(id), |&id| tree.parent(id)).all(|id| {
+            // Below the common root of all drives the names are the drives.
+            let drive = self.is_all_drives() && tree.parent(id) == Some(tree.root());
+            drive || !odd(id)
+        })
+    }
+
+    /// Follows a rename made on the disk.
+    #[cfg(feature = "gui")]
+    pub(crate) fn renamed(&mut self, id: NodeId, name: &str) {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let Some(arc) = self.data.clone() else {
+            return;
+        };
+        let parent = read_data(&arc).tree.parent(id);
+        if write_data(&arc).rename_entry(id, &units)
+            && let Some(parent) = parent
+        {
+            self.structure_changed(parent);
+        }
     }
 
     pub fn is_all_drives(&self) -> bool {
@@ -723,6 +765,16 @@ impl AppModel {
     /// Whether a part of the view is still being built.
     pub fn building(&self) -> bool {
         self.list_job.borrow().is_some() || self.map_job.is_some()
+    }
+
+    /// Whether the list and the map on screen are those of the finished scan.
+    #[cfg(feature = "gui")]
+    pub(crate) fn settled(&self) -> bool {
+        !self.building()
+            && self.data.as_ref().is_some_and(|arc| {
+                let data = read_data(arc);
+                data.phase.is_terminal() && self.pinned_revision.get() == data.revision
+            })
     }
 
     pub fn poll(&mut self) -> bool {
@@ -829,12 +881,20 @@ impl AppModel {
     }
 
     #[cfg(feature = "gui")]
-    pub(crate) fn gui_metrics(&self, first: Option<Instant>) -> Option<serde_json::Value> {
+    pub(crate) fn gui_metrics(
+        &self,
+        first: Option<Instant>,
+        ready: Option<Instant>,
+    ) -> Option<serde_json::Value> {
         let data = read_data(self.data.as_ref()?);
         let m = crate::profile::current_memory();
         Some(
             serde_json::json!({"backend":if data.mft {"MFT"}else{"Win32"},"elapsed_ms":data.elapsed_ms?,
             "first_paint_ms":first.map(|t|t.saturating_duration_since(data.started).as_secs_f64()*1000.0),
+            "ready_ms":ready.map(|t|t.saturating_duration_since(data.started).as_secs_f64()*1000.0),
+            "blocked_ms":data.blocked_ms,
+            "mft_open_ms":data.mft_stages.map(|s|s.open),"mft_first_ms":data.mft_stages.map(|s|s.first),
+            "mft_wait_ms":data.mft_stages.map(|s|s.wait),"mft_build_ms":data.mft_stages.map(|s|s.build),
             "files":data.files,"dirs":data.directories,"bytes":data.known_bytes,"phase":format!("{:?}",data.phase),
             "peak_ws":m.peak_working_set_bytes,"end_ws":m.working_set_bytes,"private":m.private_bytes}),
         )
@@ -963,6 +1023,8 @@ impl AppModel {
         if !valid {
             return false;
         }
+        // The details show the skipped place, so commands must not reach marks.
+        self.clear_marks();
         self.selection = Some(Selection::Issue(index));
         self.selection_index = None;
         self.focus = Focus::Issues;
@@ -1388,6 +1450,14 @@ impl AppModel {
         }
         self.pin_current_revision();
         self.reconcile(!filter_changed);
+    }
+
+    /// Limits the filter to files changed in the last `days`, or longer ago
+    /// than that for a negative number. Zero accepts every date.
+    pub fn set_filter_age(&mut self, days: i32) {
+        self.filter_draft.age = days;
+        let name = self.filter_draft.name.clone();
+        self.set_filter_field(FilterField::Name, &name);
     }
 
     pub fn clear_filter(&mut self) {
@@ -2043,6 +2113,16 @@ impl AppModel {
         }
     }
 
+    /// Entry behind the selected skipped place.
+    #[cfg(feature = "gui")]
+    pub(crate) fn issue_node(&self) -> Option<NodeId> {
+        let Some(Selection::Issue(index)) = self.selection else {
+            return None;
+        };
+        let data = read_data(self.data.as_ref()?);
+        data.issues.get(index).map(|issue| issue.node)
+    }
+
     pub fn is_marked(&self, id: NodeId) -> bool {
         self.marked.contains(&id)
     }
@@ -2406,6 +2486,9 @@ impl AppModel {
                 self.set_filter_field(field, value);
             }
         }
+        if draft.age != 0 {
+            self.set_filter_age(draft.age);
+        }
     }
 
     pub fn set_message(&mut self, text: impl Into<String>) {
@@ -2415,7 +2498,7 @@ impl AppModel {
     #[cfg(feature = "gui")]
     pub(crate) fn finished_record(&self) -> Option<crate::settings::ScanRecord> {
         let data = read_data(self.data.as_ref()?);
-        if !matches!(data.phase, ScanPhase::Complete | ScanPhase::Partial) {
+        if !matches!(data.phase, ScanPhase::Complete | ScanPhase::Partial) || data.saved.is_some() {
             return None;
         }
         Some(crate::settings::ScanRecord {
@@ -2484,6 +2567,22 @@ impl AppModel {
                 ),
             ),
             ("Partie danych", format_count(data.batches)),
+            (
+                "Skaner czekał na okno",
+                format_elapsed_ms(data.blocked_ms),
+            ),
+            (
+                "Etapy MFT",
+                data.mft_stages.map_or("—".into(), |s| {
+                    format!(
+                        "przygotowanie woluminu {} · pierwsze dane {} · czekanie na dysk {} · budowa drzewa {}",
+                        format_elapsed_ms(s.open),
+                        format_elapsed_ms(s.first),
+                        format_elapsed_ms(s.wait),
+                        format_elapsed_ms(s.build)
+                    )
+                }),
+            ),
             (
                 "Rekordy drzewa",
                 format!("{} z {}", size(nodes), size(nodes_cap)),
@@ -3110,6 +3209,12 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
     let Some(data) = data else {
         return view;
     };
+    let saved = data.saved.map(|when| {
+        #[cfg(feature = "gui")]
+        return format!("Zapisany skan z {}.", crate::metadata::stamp(when));
+        #[cfg(not(feature = "gui"))]
+        return format!("Zapisany skan {when}.");
+    });
     view.files = data.files;
     view.directories = data.directories;
     view.bytes_text = format_bytes(data.known_bytes);
@@ -3119,7 +3224,11 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
         ScanPhase::Scanning => {
             view.phase_label = "Skanowanie…".into();
             let entries = data.files + data.directories;
-            view.detail = if entries == 0 {
+            view.detail = if data.mft_opening && !data.mft {
+                // Before the first raw read Windows empties its cache of the
+                // volume. After a regular scan of a large disk this takes a while.
+                "Windows przygotowuje wolumin do odczytu MFT.".into()
+            } else if entries == 0 {
                 "Szukamy plików w wybranym folderze.".into()
             } else {
                 format!(
@@ -3178,6 +3287,10 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
     }
     if let Some(reason) = &data.fallback {
         view.detail = format!("Skan Win32. {reason}");
+    }
+    if let Some(text) = saved.filter(|_| view.has_result) {
+        view.detail = text;
+        view.show_result_detail = true;
     }
     view
 }
@@ -4350,6 +4463,26 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_filter_brings_back_its_date() {
+        let mut app = AppModel::with_source(String::new(), 1);
+        let draft = FilterDraft {
+            extension: "zip".into(),
+            age: -365,
+            ..Default::default()
+        };
+        app.set_filter_draft(&draft);
+        assert_eq!(app.filter_draft(), draft);
+        assert_eq!(app.filter().age, -365);
+        app.set_filter_draft(&FilterDraft {
+            age: 7,
+            ..Default::default()
+        });
+        assert!(app.filter_active() && app.filter().extension.is_none());
+        app.clear_filter();
+        assert!(!app.filter_active());
+    }
+
+    #[test]
     fn map_levels_limit_visible_depth_and_keep_selection() {
         let temp = TempDir::new("map-levels");
         write_file(&temp.path().join("a/b/c/d/file.bin"), 100);
@@ -4364,13 +4497,15 @@ mod tests {
         assert!(!app.tile_meta(b).unwrap().expanded);
         assert_eq!(app.tile_meta(b).unwrap().share_tenths, None);
         assert!(app.select_node(b));
-        for (requested, expected) in [(0, 1), (3, 3), (255, 4), (2, 2)] {
+        for (requested, expected) in [(0, 1), (3, 3), (255, MAX_MAP_LEVELS), (2, 2)] {
             app.set_map_levels(requested);
             assert_eq!(app.map_levels(), expected);
             assert!(app.layout().is_none());
             assert!(app.hit_test_tile(10., 10.).is_none());
             app.ensure_layout(1200., 900., 1.).unwrap();
-            assert_eq!(app.layout().unwrap().tiles().len(), usize::from(expected));
+            // The branch itself ends with the file on the fifth level.
+            let shown = usize::from(expected.min(5));
+            assert_eq!(app.layout().unwrap().tiles().len(), shown);
             assert_eq!(app.selection(), Some(Selection::Node(b)));
             assert_eq!(app.folder(), Some(root));
             app.set_map_levels(expected);
@@ -5124,6 +5259,18 @@ mod tests {
         let idle = AppModel::new(2);
         assert!(!idle.can_explore());
         assert!(idle.details().is_none());
+    }
+
+    #[test]
+    fn status_explains_the_wait_before_the_first_mft_records() {
+        let waiting = "Windows przygotowuje wolumin do odczytu MFT.";
+        let mut data = ScanData::new(ScanId::next());
+        assert_ne!(status_from(Some(&data)).detail, waiting);
+        data.mft_opening = true;
+        assert_eq!(status_from(Some(&data)).detail, waiting);
+        // The first published records replace the notice with their count.
+        data.publish_mft();
+        assert_ne!(status_from(Some(&data)).detail, waiting);
     }
 
     #[test]

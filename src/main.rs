@@ -6,6 +6,8 @@ mod analysis;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod app;
 #[cfg(feature = "gui")]
+mod archive;
+#[cfg(feature = "gui")]
 mod branches;
 #[cfg(feature = "gui")]
 mod changes;
@@ -40,6 +42,7 @@ mod tree_scan;
 mod ui;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod view;
+mod wake;
 mod walk;
 mod windows;
 

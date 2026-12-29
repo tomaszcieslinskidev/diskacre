@@ -339,7 +339,9 @@ impl Index {
                 return;
             };
             let matches = match group {
-                Group::Search(_) => matcher.as_mut().is_some_and(|m| m.accepts(t.name(id), n)),
+                Group::Search(_) => matcher
+                    .as_mut()
+                    .is_some_and(|m| m.accepts(t.name(id), n, t.modified(id).unwrap_or(0))),
                 Group::Copies(other) => {
                     t.file_bytes(*other) == Some(n) && t.name(*other) == t.name(id)
                 }
@@ -881,6 +883,7 @@ mod tests {
             min_bytes: Some(298),
             max_bytes: None,
             name: None,
+            age: 0,
         });
         let found = collect(
             &data,
