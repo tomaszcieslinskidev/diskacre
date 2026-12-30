@@ -6,7 +6,7 @@ use crate::scan::{CoverageIssue, ScanId, ScanPhase};
 use crate::tree::{NodeId, Tree};
 use std::path::{Path, PathBuf};
 
-const MIN_BYTES_ERROR: &str = "Minimum rozmiaru musi być liczbą całkowitą, np. 500 MiB lub 2 GB";
+const MIN_BYTES_ERROR: &str = "The smallest size must be a whole number, e.g. 500 MiB or 2 GB";
 
 fn parse_minimum(text: &str) -> Option<u64> {
     let end = text.bytes().take_while(u8::is_ascii_digit).count();
@@ -65,9 +65,11 @@ impl Filter {
                     .is_some_and(|ext| ext.trim_matches('.').is_empty())
             })
         }) {
-            return Err("Po ! podaj rozszerzenie, np. !tmp".into());
+            return Err(tr!("Enter an extension after !, e.g. !tmp").into());
         }
-        let parse = |s: &str| parse_minimum(s.trim()).ok_or_else(|| MIN_BYTES_ERROR.to_string());
+        let parse = |s: &str| {
+            parse_minimum(s.trim()).ok_or_else(|| crate::lang::get(MIN_BYTES_ERROR).to_string())
+        };
         let (min_bytes, max_bytes) = match trimmed(&draft.min_bytes) {
             None => (None, None),
             Some(text) if text.starts_with('=') => {
@@ -79,10 +81,10 @@ impl Filter {
                 let lo = trimmed(lo).map(parse).transpose()?;
                 let hi = trimmed(hi).map(parse).transpose()?;
                 if lo.is_none() && hi.is_none() {
-                    return Err("Podaj granicę rozmiaru, np. ..10 MiB".into());
+                    return Err(tr!("Enter a size limit, e.g. ..10 MiB").into());
                 }
                 if lo.zip(hi).is_some_and(|(a, b)| a > b) {
-                    return Err("Dolna granica rozmiaru przekracza górną".into());
+                    return Err(tr!("The lower size limit is above the upper one").into());
                 }
                 (lo, hi)
             }
@@ -901,18 +903,18 @@ pub fn node_details(tree: &Tree, root: &Path, id: NodeId, denominator: Option<u6
         match total.known_bytes {
             None => (
                 SizeState::Overflow,
-                Some("rozmiar przekracza zakres".to_string()),
+                Some(tr!("size out of range").to_string()),
             ),
             Some(bytes) if total.incomplete && bytes == 0 => (
                 SizeState::Unknown,
-                Some("brak znanych danych o rozmiarze".to_string()),
+                Some(tr!("no known size data").to_string()),
             ),
             Some(bytes) => (SizeState::Known(bytes), None),
         }
     } else {
         match tree.file_bytes(id) {
             Some(bytes) => (SizeState::Known(bytes), None),
-            None => (SizeState::Unknown, Some("nieznany rozmiar".to_string())),
+            None => (SizeState::Unknown, Some(tr!("size unknown").to_string())),
         }
     };
     let share = match (size, denominator) {
@@ -937,7 +939,7 @@ pub fn node_details(tree: &Tree, root: &Path, id: NodeId, denominator: Option<u6
 pub fn issue_details(tree: &Tree, root: &Path, index: usize, issue: &CoverageIssue) -> Details {
     let label = issue.kind.label();
     let reason = match issue.os_code {
-        Some(code) => format!("{label} (kod {code})"),
+        Some(code) => tr!("{0} (code {1})", label, code),
         None => label.to_string(),
     };
     Details {

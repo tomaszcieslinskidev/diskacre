@@ -1,6 +1,7 @@
 //! On-demand reports. Only materialize paths for retained rows.
 pub mod copies;
 pub mod kinds;
+use crate::lang::get;
 use crate::{
     scan::SharedData,
     tree::{NodeId, Tree},
@@ -17,24 +18,24 @@ const LIMIT: usize = 250;
 pub const PAGES: usize = 12;
 const DAY: u32 = 86_400;
 const AGES: [(u32, &str); 8] = [
-    (7, "Ostatnie 7 dni"),
-    (30, "8 – 30 dni"),
-    (90, "31 – 90 dni"),
-    (365, "3 – 12 miesięcy"),
-    (2 * 365, "1 – 2 lata"),
-    (5 * 365, "2 – 5 lat"),
-    (u32::MAX, "Ponad 5 lat"),
-    (0, "Data nieznana"),
+    (7, "Last 7 days"),
+    (30, "8 – 30 days"),
+    (90, "31 – 90 days"),
+    (365, "3 – 12 months"),
+    (2 * 365, "1 – 2 years"),
+    (5 * 365, "2 – 5 years"),
+    (u32::MAX, "Over 5 years"),
+    (0, "Date unknown"),
 ];
 /// Groups worth a look before removal. A file belongs to the first match.
 const CLEANUP: [&str; 7] = [
-    "Pliki tymczasowe i niedokończone pobrania",
-    "Zrzuty pamięci",
-    "Dzienniki",
-    "Kopie zapasowe i stare wersje",
-    "Instalatory i obrazy starsze niż pół roku",
-    "≥ 100 MiB, bez zmian od 2 lat",
-    "Puste pliki",
+    "Temporary files and unfinished downloads",
+    "Memory dumps",
+    "Logs",
+    "Backups and old versions",
+    "Installers and disk images older than half a year",
+    "≥ 100 MiB, unchanged for 2 years",
+    "Empty files",
 ];
 
 fn age(modified: u32, now: u32) -> usize {
@@ -89,21 +90,21 @@ const BANDS: [&str; 8] = [
     "≥ 10 GiB",
 ];
 const ATTRS: [(u32, &str); 15] = [
-    (1, "Tylko do odczytu"),
-    (2, "Ukryte"),
-    (4, "Systemowe"),
-    (0x20, "Archiwalne"),
-    (0x200, "Rzadkie"),
-    (0x800, "Skompresowane"),
+    (1, "Read-only"),
+    (2, "Hidden"),
+    (4, "System"),
+    (0x20, "Archive"),
+    (0x200, "Sparse"),
+    (0x800, "Compressed"),
     (0x1000, "Offline"),
-    (0x4000, "Szyfrowane"),
-    (0x80, "Normalne"),
-    (0x100, "Tymczasowe"),
-    (0x400, "Punkty ponownej analizy"),
-    (0x2000, "Bez indeksowania treści"),
-    (0x8000, "Strumień integralności"),
-    (0x80000, "Przypięte lokalnie"),
-    (0x100000, "Nieprzypięte"),
+    (0x4000, "Encrypted"),
+    (0x80, "Normal"),
+    (0x100, "Temporary#attribute"),
+    (0x400, "Reparse points"),
+    (0x2000, "Content not indexed"),
+    (0x8000, "Integrity stream"),
+    (0x80000, "Pinned locally"),
+    (0x100000, "Unpinned"),
 ];
 
 #[derive(Default, Copy, Clone)]
@@ -305,17 +306,22 @@ impl Group {
         }
         match page {
             8 => Some(Self::Category(
-                FILE_KINDS.iter().find(|(_, name)| *name == row.label)?.0,
+                FILE_KINDS
+                    .iter()
+                    .find(|(_, name)| get(name) == row.label)?
+                    .0,
             )),
-            2 if row.label == "Bez rozszerzenia" => Some(Self::Extension(Vec::new())),
+            2 if row.label == tr!("No extension") => Some(Self::Extension(Vec::new())),
             2 => Some(Self::Extension(
                 row.label.strip_prefix('.')?.encode_utf16().collect(),
             )),
-            3 => Some(Self::Size(BANDS.iter().position(|&s| s == row.label)?)),
-            9 => Some(Self::Age(AGES.iter().position(|a| a.1 == row.label)?)),
-            10 => Some(Self::Cleanup(CLEANUP.iter().position(|&s| s == row.label)?)),
+            3 => Some(Self::Size(BANDS.iter().position(|s| get(s) == row.label)?)),
+            9 => Some(Self::Age(AGES.iter().position(|a| get(a.1) == row.label)?)),
+            10 => Some(Self::Cleanup(
+                CLEANUP.iter().position(|s| get(s) == row.label)?,
+            )),
             4 => Some(Self::Attribute(
-                ATTRS.iter().find(|(_, s)| *s == row.label)?.0,
+                ATTRS.iter().find(|(_, s)| get(s) == row.label)?.0,
             )),
             _ => None,
         }
@@ -637,45 +643,45 @@ pub fn collect(
         .into_iter()
         .map(|(key, slot)| {
             idx.totals[slot].row(if key.is_empty() {
-                "Bez rozszerzenia".into()
+                tr!("No extension").into()
             } else {
                 format!(".{}", String::from_utf16_lossy(&key))
             })
         })
         .collect();
     if idx.extra.count > 0 {
-        types.push(idx.extra.row("Pozostałe rozszerzenia".into()));
+        types.push(idx.extra.row(tr!("Other extensions").into()));
     }
     types.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.label.cmp(&b.label)));
     let bands = idx
         .bands
         .into_iter()
         .zip(BANDS)
-        .map(|(s, label)| s.row(label.into()))
+        .map(|(s, label)| s.row(get(label).into()))
         .collect();
     let attr = idx
         .attrs
         .into_iter()
         .zip(ATTRS)
-        .map(|(s, (_, label))| s.row(label.into()))
+        .map(|(s, (_, label))| s.row(get(label).into()))
         .collect();
     let categories = idx
         .categories
         .into_iter()
         .zip(FILE_KINDS)
-        .map(|(sum, (_, label))| sum.row(label.into()))
+        .map(|(sum, (_, label))| sum.row(get(label).into()))
         .collect();
     let ages = idx
         .ages
         .into_iter()
         .zip(AGES)
-        .map(|(sum, (_, label))| sum.row(label.into()))
+        .map(|(sum, (_, label))| sum.row(get(label).into()))
         .collect();
     let review = idx
         .cleanup
         .into_iter()
         .zip(CLEANUP)
-        .map(|(sum, label)| sum.row(label.into()))
+        .map(|(sum, label)| sum.row(get(label).into()))
         .collect();
     let mut links = paths(idx.links)?;
     for row in &mut links {
@@ -729,10 +735,11 @@ pub fn collect(
 pub fn csv<'a>(lengths: bool, rows: impl IntoIterator<Item = &'a Row>) -> String {
     use std::fmt::Write;
     let mut text = String::from(if lengths {
-        "Ścieżka;Bajty;Długość UTF-16;Niepełne;Na dysku;Uwagi\r\n"
+        tr!("Path;Bytes;UTF-16 length;Incomplete;On disk;Notes")
     } else {
-        "Nazwa;Bajty;Pliki;Niepełne;Na dysku;Uwagi\r\n"
+        tr!("Name;Bytes;Files;Incomplete;On disk;Notes")
     });
+    text.push_str("\r\n");
     for row in rows {
         crate::export::csv_field(&mut text, &row.label);
         let _ = write!(
@@ -740,7 +747,7 @@ pub fn csv<'a>(lengths: bool, rows: impl IntoIterator<Item = &'a Row>) -> String
             ";{};{};{};{};",
             row.bytes,
             row.count,
-            if row.partial { "tak" } else { "nie" },
+            if row.partial { tr!("yes") } else { tr!("no") },
             row.allocated.map_or(String::new(), |n| n.to_string()),
         );
         if let Some(note) = &row.note {

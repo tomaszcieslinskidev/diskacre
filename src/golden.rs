@@ -48,7 +48,7 @@ pub(crate) fn verify_golden(fixture: &GoldenFixture, workers: usize) -> GoldenRe
     let mut mismatches = Vec::new();
     if actual_status != manifest.expected_status {
         mismatches.push(format!(
-            "status: oczekiwano {}, otrzymano {}",
+            "status: expected {}, got {}",
             manifest.expected_status, actual_status
         ));
     }
@@ -58,7 +58,7 @@ pub(crate) fn verify_golden(fixture: &GoldenFixture, workers: usize) -> GoldenRe
             let actual = tree.total(tree.root()).known_bytes;
             if actual != Some(expected) {
                 mismatches.push(format!(
-                    "znane bajty: oczekiwano {expected}, otrzymano {}",
+                    "known bytes: expected {expected}, got {}",
                     format_bytes(actual)
                 ));
             }
@@ -67,7 +67,7 @@ pub(crate) fn verify_golden(fixture: &GoldenFixture, workers: usize) -> GoldenRe
         None => {
             if tree.len() != 1 {
                 mismatches.push(format!(
-                    "drzewo: oczekiwano samego korzenia, otrzymano {} węzłów",
+                    "tree: expected only the root, got {} nodes",
                     tree.len()
                 ));
             }
@@ -78,26 +78,26 @@ pub(crate) fn verify_golden(fixture: &GoldenFixture, workers: usize) -> GoldenRe
     let actual_files = data.files;
     if actual_files != manifest.expected_files {
         mismatches.push(format!(
-            "pliki: oczekiwano {}, otrzymano {actual_files}",
+            "files: expected {}, got {actual_files}",
             manifest.expected_files
         ));
     }
 
     for entry in &manifest.entries {
         let Some(node) = find_node(tree, &entry.path) else {
-            mismatches.push(format!("brak wpisu: {}", entry.path));
+            mismatches.push(format!("missing entry: {}", entry.path));
             continue;
         };
         match entry.class {
             EntryClass::File | EntryClass::Hardlink => {
                 if tree.is_dir(node) {
                     mismatches.push(format!(
-                        "wpis {}: oczekiwano pliku, otrzymano katalog",
+                        "entry {}: expected a file, got a folder",
                         entry.path
                     ));
                 } else if tree.file_bytes(node) != entry.known_bytes {
                     mismatches.push(format!(
-                        "wpis {}: zły rozmiar: oczekiwano {}, otrzymano {}",
+                        "entry {}: wrong size: expected {}, got {}",
                         entry.path,
                         format_bytes(entry.known_bytes),
                         format_bytes(tree.file_bytes(node))
@@ -107,7 +107,7 @@ pub(crate) fn verify_golden(fixture: &GoldenFixture, workers: usize) -> GoldenRe
             EntryClass::ReparsePoint => {
                 if !tree.is_dir(node) {
                     mismatches.push(format!(
-                        "wpis {}: oczekiwano katalogu, otrzymano plik",
+                        "entry {}: expected a folder, got a file",
                         entry.path
                     ));
                 } else if !data
@@ -116,7 +116,7 @@ pub(crate) fn verify_golden(fixture: &GoldenFixture, workers: usize) -> GoldenRe
                     .any(|issue| issue.node == node && issue.kind == IssueKind::Reparse)
                 {
                     mismatches.push(format!(
-                        "wpis {}: brak wpisu reparse na liście luk",
+                        "entry {}: no reparse point on the list of gaps",
                         entry.path
                     ));
                 }
@@ -213,7 +213,7 @@ mod tests {
         fn new() -> Self {
             let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let path =
-                std::env::temp_dir().join(format!("disk-dfs-golden-{}-{id}", std::process::id()));
+                std::env::temp_dir().join(format!("diskacre-golden-{}-{id}", std::process::id()));
             let _ = fixture::remove_golden(&path);
             if path.is_dir() {
                 let _ = fs::remove_dir_all(&path);

@@ -189,8 +189,8 @@ impl AppView {
         if p.types.lines.is_empty() {
             content.push(
                 empty(
-                    "Brak plików",
-                    "Ten folder nie zawiera plików o znanym rozmiarze.",
+                    tr!("No files"),
+                    tr!("This folder has no files of a known size."),
                 )
                 .into_any_element(),
             );
@@ -205,16 +205,16 @@ impl AppView {
         };
         let table = width - side;
         let columns = fit(table);
-        let mut header = head_row().child(head_cell("Typ", None));
+        let mut header = head_row().child(head_cell(tr!("Type"), None));
         if columns.count {
-            header = header.child(head_cell("Pliki", Some(84.)));
+            header = header.child(head_cell(tr!("Files"), Some(84.)));
         }
-        header = header.child(head_cell("Rozmiar", Some(table::SIZE)));
+        header = header.child(head_cell(tr!("Size"), Some(table::SIZE)));
         if columns.allocated {
-            header = header.child(head_cell("Na dysku", Some(table::SIZE)));
+            header = header.child(head_cell(tr!("On disk"), Some(table::SIZE)));
         }
         if columns.share {
-            header = header.child(head_cell("Udział", Some(128.)));
+            header = header.child(head_cell(tr!("Share"), Some(128.)));
         }
         let list = uniform_list(
             "types",
@@ -292,7 +292,7 @@ impl AppView {
                                     div()
                                         .id(("type-fold", index))
                                         .role(Role::Button)
-                                        .aria_label("Zwiń lub rozwiń kategorię")
+                                        .aria_label(tr!("Collapse or expand the category"))
                                         .flex_none()
                                         .w(px(14.))
                                         .text_color(color(INK_DIM))
@@ -325,11 +325,7 @@ impl AppView {
                                         .font_weight(FontWeight::NORMAL)
                                         .text_size(px(12.))
                                         .text_color(color(INK_DIM))
-                                        .child(match count {
-                                            1 => "1 typ".to_owned(),
-                                            n if (2..5).contains(&n) => format!("{n} typy"),
-                                            n => format!("{n} typów"),
-                                        }),
+                                        .child(trn!(count as u64, "{0} type|{0} types", count)),
                                 ),
                         )
                 }
@@ -390,20 +386,17 @@ impl AppView {
             .border_color(color(LINE));
         let Some(chosen) = &p.types.chosen else {
             return pane.child(empty(
-                "Wybierz typ",
-                "Tu pojawią się jego największe pliki.",
+                tr!("Choose a type"),
+                tr!("Its largest files will appear here."),
             ));
         };
         let pane = pane.child(
             head_row()
-                .child(head_cell(
-                    format!("Największe pliki: {}", chosen.label),
-                    None,
-                ))
-                .child(head_cell("Rozmiar", Some(table::SIZE))),
+                .child(head_cell(tr!("Largest files: {0}", chosen.label), None))
+                .child(head_cell(tr!("Size"), Some(table::SIZE))),
         );
         let Some(files) = &chosen.files else {
-            return pane.child(empty("Szukanie plików…", ""));
+            return pane.child(empty(tr!("Looking for files…"), ""));
         };
         let list = uniform_list(
             "type-files",
@@ -432,18 +425,20 @@ impl AppView {
                 .border_t_1()
                 .border_color(color(LINE))
                 .child(
-                    chip("type-report", "Wybierz pliki…", false)
-                        .tooltip(panels::tip(
-                            "Pełny raport tego typu: zaznaczanie, Kosz i podział na foldery",
-                        ))
+                    chip("type-report", tr!("Choose files…"), false)
+                        .tooltip(panels::tip(tr!(
+                            "Full report for this type: selecting, Recycle Bin and split by folder"
+                        )))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.start_report(Some(group.clone()), label.clone(), cx);
                         })),
                 )
                 .when_some(extension, |el, extension| {
                     el.child(
-                        chip("type-map", "Pokaż na mapie", false)
-                            .tooltip(panels::tip("Wyróżnij te pliki na mapie i liście"))
+                        chip("type-map", tr!("Show on the map"), false)
+                            .tooltip(panels::tip(tr!(
+                                "Highlight these files on the map and in the list"
+                            )))
                             .on_click(
                                 cx.listener(move |v, _, _, cx| v.show_on_map(&extension, cx)),
                             ),

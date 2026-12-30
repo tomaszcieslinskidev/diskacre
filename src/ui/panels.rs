@@ -20,6 +20,9 @@ pub(super) struct Chrome {
     pub issues: bool,
     pub message: bool,
     pub report: bool,
+    /// Whether the user wants to see the details. The model owns this choice;
+    /// the settings only remember it for the next start.
+    pub details: bool,
     /// Nothing was scanned yet, so only the start page is shown.
     pub start: bool,
 }
@@ -53,7 +56,7 @@ impl Frame {
             s.tree_width.min(viewport.0 * 0.4),
         );
         let mut details = on(
-            s.details_open && !chrome.start,
+            chrome.details && !chrome.start,
             s.details_width.min(viewport.0 * 0.4),
         );
         let center = |tree: f32, details: f32| {
@@ -65,16 +68,19 @@ impl Frame {
         } else {
             CENTER_MIN
         };
-        // A narrow window first shrinks and then hides the side panes.
-        for (pane, least) in [(0, DETAILS_WIDTH.0), (1, TREE_WIDTH.0)] {
-            let missing = least_center - center(tree, details);
-            let size = if pane == 0 { &mut details } else { &mut tree };
-            if missing > 0. && *size > 0. {
-                *size = if *size - missing >= least {
-                    *size - missing
-                } else {
-                    0.
-                };
+        // Both side panes shrink before one of them has to go. The tree goes
+        // first: the path bar replaces it, and nothing replaces the details.
+        for hide in [false, true] {
+            for (tree_pane, least) in [(true, TREE_WIDTH.0), (false, DETAILS_WIDTH.0)] {
+                let missing = least_center - center(tree, details);
+                let size = if tree_pane { &mut tree } else { &mut details };
+                if missing > 0. && *size > 0. {
+                    *size = if hide {
+                        0.
+                    } else {
+                        (*size - missing).max(least.min(*size))
+                    };
+                }
             }
         }
         let center = center(tree, details).max(120.);
@@ -128,6 +134,7 @@ impl AppView {
                 issues: self.model.issues_open(),
                 message: self.model.message().is_some() || self.notice.is_some(),
                 report: self.report.is_some(),
+                details: self.model.details_open(),
                 start: self.model.scan_generation().is_none(),
             },
             &self.settings,
@@ -312,12 +319,12 @@ impl AppView {
             panel = panel.child(self.favorite_rows(cx));
         }
         panel = panel.child(
-            pane_header("Foldery").child(
+            pane_header(tr!("Folders")).child(
                 action_button(
                     cx,
                     "collapse-tree",
-                    "Zwiń",
-                    "Zwiń wszystkie gałęzie",
+                    tr!("Collapse"),
+                    tr!("Collapse all branches"),
                     ButtonState::new(ButtonKind::GhostSmall).enabled(rows.is_some()),
                     |_| {},
                 )
@@ -335,7 +342,7 @@ impl AppView {
                         .p(px(10.))
                         .text_size(px(12.))
                         .text_color(color(INK_DIM))
-                        .child("Drzewo pojawi się po rozpoczęciu skanu."),
+                        .child(tr!("The tree appears once a scan starts.")),
                 )
                 .into_any_element();
         };
@@ -353,7 +360,7 @@ impl AppView {
                 div()
                     .id("tree")
                     .role(Role::Tree)
-                    .aria_label("Drzewo folderów")
+                    .aria_label(tr!("Folder tree"))
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -391,7 +398,7 @@ impl AppView {
                 let name = if id != tree.root() {
                     String::from_utf16_lossy(tree.name(id))
                 } else if root.as_os_str().is_empty() {
-                    crate::app::ALL_DRIVES.to_owned()
+                    tr!("All drives").to_owned()
                 } else {
                     root.display().to_string()
                 };
@@ -502,7 +509,7 @@ impl AppView {
             .flex()
             .flex_none()
             .flex_col()
-            .child(pane_header("Ulubione"));
+            .child(pane_header(tr!("Favorites")));
         let mut rows = div()
             .id("favorites")
             .flex()
@@ -554,7 +561,7 @@ impl AppView {
                 div()
                     .id(("favorite-remove", index))
                     .role(Role::Button)
-                    .aria_label("Usuń z ulubionych")
+                    .aria_label(tr!("Remove from favorites"))
                     .flex_none()
                     .px(px(5.))
                     .text_color(color(INK_DIM))
@@ -611,7 +618,7 @@ impl AppView {
             .gap(px(4.))
             .text_size(px(12.))
             .text_color(color(INK_DIM))
-            .child("Ulubione");
+            .child(tr!("Favorites"));
         for (index, path) in self.settings.favorites.iter().enumerate() {
             bar = bar.child(self.favorite(index, path, cx).max_w(px(200.)));
         }
@@ -644,10 +651,13 @@ impl AppView {
                             .min_w_0()
                             .truncate()
                             .text_color(color(INK))
-                            .child(scan.path.clone()),
+                            .child(crate::app::place_name(&scan.path).to_owned()),
                     )
                     .child(number(crate::metadata::stamp(scan.when), 124.))
-                    .child(number(format!("{} plików", format_count(scan.files)), 136.))
+                    .child(number(
+                        trn!(scan.files, "{0} file|{0} files", format_count(scan.files)),
+                        136.,
+                    ))
                     .child(number(
                         format!(
                             "{}{}",
@@ -754,9 +764,13 @@ mod tests {
     use super::*;
 
     fn settings() -> Settings {
-        Settings {
-            details_open: true,
-            ..Settings::default()
+        Settings::default()
+    }
+
+    fn shown() -> Chrome {
+        Chrome {
+            details: true,
+            ..Chrome::default()
         }
     }
 
@@ -765,7 +779,7 @@ mod tests {
         let s = settings();
         for view in [ViewMode::List, ViewMode::Map, ViewMode::Split] {
             for (w, h) in [(1240., 800.), (900., 600.), (2560., 1400.)] {
-                let f = Frame::new((w, h), Chrome::default(), &s, view);
+                let f = Frame::new((w, h), shown(), &s, view);
                 let used = f.tree + f.center + f.details + 2. * DIVIDER;
                 assert!((used - w).abs() < 0.01, "{f:?}");
                 assert_eq!(f.top + f.height + SELECTION_HEIGHT + STATUS_BAR_HEIGHT, h);
@@ -786,10 +800,9 @@ mod tests {
             filter: true,
             issues: true,
             message: true,
-            report: false,
-            start: false,
+            ..shown()
         };
-        let plain = Frame::new((1240., 800.), Chrome::default(), &s, ViewMode::Map);
+        let plain = Frame::new((1240., 800.), shown(), &s, ViewMode::Map);
         let busy = Frame::new((1240., 800.), all, &s, ViewMode::Map);
         assert_eq!(
             plain.height - busy.height,
@@ -800,7 +813,6 @@ mod tests {
                 + MESSAGE_BAR_HEIGHT
         );
         s.tree_open = false;
-        s.details_open = false;
         s.legend_open = false;
         let bare = Frame::new((1240., 800.), Chrome::default(), &s, ViewMode::Map);
         assert_eq!((bare.tree, bare.details, bare.center), (0., 0., 1240.));
@@ -810,17 +822,29 @@ mod tests {
     #[test]
     fn narrow_windows_give_up_side_panes_first() {
         let s = settings();
-        let f = Frame::new((780., 600.), Chrome::default(), &s, ViewMode::Split);
+        let f = Frame::new((780., 600.), shown(), &s, ViewMode::Split);
         assert!(f.tree > 0. && f.center >= CENTER_MIN);
+        assert!(f.details > 0., "both panes shrink before one is hidden");
         let report = Chrome {
             report: true,
-            ..Chrome::default()
+            ..shown()
         };
-        let f = Frame::new((1100., 700.), report, &s, ViewMode::Split);
-        assert!(f.tree > 0. && f.details == 0. && f.center >= REPORT_MIN);
-        let f = Frame::new((420., 300.), Chrome::default(), &s, ViewMode::Split);
+        let f = Frame::new((1240., 800.), report, &s, ViewMode::Split);
+        assert!(f.tree > 0. && f.details > 0. && f.center >= REPORT_MIN);
+        let f = Frame::new((1000., 700.), report, &s, ViewMode::Split);
+        assert!(f.tree == 0. && f.details > 0. && f.center >= REPORT_MIN);
+        let wide = Settings {
+            tree_width: 341.,
+            ..settings()
+        };
+        for report in [false, true] {
+            let chrome = Chrome { report, ..shown() };
+            let f = Frame::new((1240., 800.), chrome, &wide, ViewMode::Split);
+            assert!(f.tree > 0. && f.details > 0., "{f:?}");
+        }
+        let f = Frame::new((420., 300.), shown(), &s, ViewMode::Split);
         assert_eq!((f.tree, f.details), (0., 0.));
-        let f = Frame::new((50., 50.), Chrome::default(), &s, ViewMode::Split);
+        let f = Frame::new((50., 50.), shown(), &s, ViewMode::Split);
         assert!(f.center >= 120. && f.map.1 >= 60. && f.list == 0.);
     }
 }

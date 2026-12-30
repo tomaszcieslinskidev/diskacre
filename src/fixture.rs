@@ -470,7 +470,7 @@ mod tests {
         fn new() -> Self {
             let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let path =
-                std::env::temp_dir().join(format!("disk-dfs-fixture-{}-{id}", std::process::id()));
+                std::env::temp_dir().join(format!("diskacre-fixture-{}-{id}", std::process::id()));
             let _ = remove_golden(&path);
             let _ = fs::remove_dir_all(&path);
             let _ = fs::remove_file(&path);

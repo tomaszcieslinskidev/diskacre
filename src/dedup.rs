@@ -24,7 +24,10 @@ const BITS: u32 = 26;
 const EDGE: u64 = 16 * 1024;
 const BUFFER: usize = 1 << 20;
 const MAX_FILES: usize = 2_000_000;
-const WORKERS: usize = 4;
+/// Opening a file mostly waits for the disk and the virus scanner, so many
+/// threads help. Reading whole files keeps the disk busy with a few.
+const PROBERS: usize = 16;
+const READERS: usize = 4;
 /// Reparse points, offline files and placeholders recalled on access.
 const SKIP: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_OFFLINE
@@ -201,16 +204,18 @@ fn full_hash(
     Ok(hash.finalize().into())
 }
 
-/// Runs `job` for every index on a few threads and keeps the input order.
+/// Runs `job` for every index on up to `most` threads and keeps the input
+/// order. A fifth of the processors stays free for the rest of the system.
 fn parallel<T: Send>(
     count: usize,
+    most: usize,
     cancel: &AtomicBool,
     job: impl Fn(usize, &mut Vec<u8>) -> Option<T> + Sync,
 ) -> Option<Vec<Option<T>>> {
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get() / 2)
-        .clamp(1, WORKERS)
+        .map_or(1, |n| n.get() * 4 / 5)
+        .clamp(1, most)
         .min(count.max(1));
     let parts: Vec<Vec<(usize, Option<T>)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -342,7 +347,7 @@ pub fn find(
     let path = |i: usize| lock(shared).tree.path(files[i].1, base);
 
     progress.begin(1, files.len() as u64);
-    let probes = parallel(files.len(), cancel, |i, buffer| {
+    let probes = parallel(files.len(), PROBERS, cancel, |i, buffer| {
         let result = probe(&path(i), files[i].0, buffer).ok();
         progress.add(1);
         result
@@ -380,7 +385,7 @@ pub fn find(
     reading.sort_unstable();
     outcome.hashed_bytes = reading.iter().map(|&i| files[i].0).sum();
     progress.begin(2, outcome.hashed_bytes);
-    let hashes = parallel(reading.len(), cancel, |n, buffer| {
+    let hashes = parallel(reading.len(), READERS, cancel, |n, buffer| {
         let i = reading[n];
         full_hash(&path(i), files[i].0, buffer, progress, cancel).ok()
     })?;

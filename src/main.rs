@@ -1,5 +1,10 @@
 #[cfg(not(windows))]
-compile_error!("disk-dfs requires Windows");
+compile_error!("diskacre requires Windows");
+
+// First, so that its macros are known in every other module.
+#[macro_use]
+#[cfg_attr(not(feature = "gui"), allow(dead_code, unused_macros))]
+mod lang;
 
 #[cfg(feature = "gui")]
 mod analysis;
@@ -107,15 +112,15 @@ enum Mode {
 }
 
 const USAGE: &str = concat!(
-    "disk-dfs [--tree | --gui] [--workers N] [ROOT]\n",
-    "       disk-dfs --smoke\n",
-    "       disk-dfs --mft <DRIVE>\n",
-    "       disk-dfs --mft-read <DRIVE>\n",
-    "       disk-dfs --mft-ram <DRIVE>\n",
-    "       disk-dfs --golden BASE [--variant complete|gap|reparse] [--seed N]\n",
-    "       disk-dfs --scale BASE ENTRIES [--seed N]\n",
-    "       disk-dfs --profile ROOT [--repeats N] [--workers N]\n",
-    "       disk-dfs --profile-cancel ROOT [--workers N] [--after-entries N]",
+    "diskacre [--tree | --gui] [--workers N] [ROOT]\n",
+    "       diskacre --smoke\n",
+    "       diskacre --mft <DRIVE>\n",
+    "       diskacre --mft-read <DRIVE>\n",
+    "       diskacre --mft-ram <DRIVE>\n",
+    "       diskacre --golden BASE [--variant complete|gap|reparse] [--seed N]\n",
+    "       diskacre --scale BASE ENTRIES [--seed N]\n",
+    "       diskacre --profile ROOT [--repeats N] [--workers N]\n",
+    "       diskacre --profile-cancel ROOT [--workers N] [--after-entries N]",
 );
 
 fn effective_workers(available: usize) -> usize {
@@ -466,35 +471,36 @@ fn parse_golden_arguments(
         if arg == "--variant" {
             let value = args
                 .next()
-                .ok_or_else(|| "brak wartości dla --variant".to_owned())?;
+                .ok_or_else(|| "missing value for --variant".to_owned())?;
             let text = value
                 .to_str()
-                .ok_or_else(|| "nieprawidłowa wartość --variant".to_owned())?;
+                .ok_or_else(|| "invalid value for --variant".to_owned())?;
             variant = match text {
                 "complete" => fixture::FixtureVariant::Complete,
                 "gap" | "with_gap" => fixture::FixtureVariant::WithGap,
                 "reparse" | "reparse_root" => fixture::FixtureVariant::ReparseRoot,
-                other => return Err(format!("nieznany wariant: {other}")),
+                other => return Err(format!("unknown variant: {other}")),
             };
         } else if arg == "--seed" {
             let value = args
                 .next()
-                .ok_or_else(|| "brak wartości dla --seed".to_owned())?;
+                .ok_or_else(|| "missing value for --seed".to_owned())?;
             let text = value
                 .to_str()
-                .ok_or_else(|| "nieprawidłowa wartość --seed".to_owned())?;
+                .ok_or_else(|| "invalid value for --seed".to_owned())?;
             seed = text
                 .parse::<u64>()
-                .map_err(|_| format!("nieprawidłowy seed: {text}"))?;
+                .map_err(|_| format!("invalid seed: {text}"))?;
         } else if arg.to_str().is_some_and(|text| text.starts_with("--")) {
-            return Err(format!("nieznany argument: {}", arg.to_string_lossy()));
+            return Err(format!("unknown argument: {}", arg.to_string_lossy()));
         } else if base.is_none() {
             base = Some(PathBuf::from(arg));
         } else {
-            return Err(format!("nieoczekiwany argument: {}", arg.to_string_lossy()));
+            return Err(format!("unexpected argument: {}", arg.to_string_lossy()));
         }
     }
-    let base = base.ok_or_else(|| format!("brak katalogu bazowego golden; użycie: {USAGE}"))?;
+    let base =
+        base.ok_or_else(|| format!("missing base directory for --golden; usage: {USAGE}"))?;
     Ok((base, fixture::FixtureSpec { seed, variant }))
 }
 
@@ -833,6 +839,6 @@ mod tests {
 
     #[test]
     fn usage_lists_mft_mode() {
-        assert!(USAGE.contains("disk-dfs --mft <DRIVE>"));
+        assert!(USAGE.contains("diskacre --mft <DRIVE>"));
     }
 }

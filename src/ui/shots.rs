@@ -1,9 +1,11 @@
-//! Pictures of every view, drawn by the real renderer in a window placed
-//! outside the desktop. Nothing is clicked and no user settings are read.
+//! Pictures of every view, drawn by the real renderer in a window on the
+//! second monitor. Nothing is clicked and no user settings are read.
 //! `DISK_SHOT_ROOT` names the folder to scan, `DISK_SHOT_DIR` the output,
 //! `DISK_SHOT_PART` one of `main`, `analysis`, `dupes` and `overlays`,
-//! `DISK_SHOT_SIZE` the window (`1440x900`), `DISK_SHOT_ONLY` a part of a name.
+//! `DISK_SHOT_SIZE` the window (`1440x900`), `DISK_SHOT_ONLY` a part of a name,
+//! `DISK_SHOT_LANG` the language (`de`).
 use super::*;
+use crate::lang::Lang;
 use gpui::{AsyncApp, WindowHandle};
 use std::path::Path;
 
@@ -49,6 +51,15 @@ impl Shots {
             })
             .unwrap();
         self.settle().await;
+    }
+
+    async fn speak(&mut self, lang: Option<Lang>) {
+        if lang.is_some() {
+            self.window
+                .update(&mut self.cx, |v, _, cx| v.set_language(lang, cx))
+                .unwrap();
+            self.settle().await;
+        }
     }
 
     /// Waits for the scan, the views built in the background and the reports.
@@ -104,10 +115,17 @@ fn first_row(v: &AppView, dir: bool) -> Option<NodeId> {
 
 async fn tour(s: &mut Shots, part: &str) {
     s.pause(300).await;
+    let lang = std::env::var("DISK_SHOT_LANG")
+        .ok()
+        .map(|code| Lang::from_code(&code).expect("DISK_SHOT_LANG"));
+    s.speak(lang).await;
     if part == "main" {
         s.shot("00-start").await;
     }
+    // The scan runs in Polish, so the change has old texts to replace.
+    s.speak(lang.map(|_| Lang::Polish)).await;
     s.act(|v, _| assert!(v.model.start_scan())).await;
+    s.speak(lang).await;
     match part {
         "main" => main_views(s).await,
         "analysis" => analysis(s).await,
@@ -131,6 +149,23 @@ async fn main_views(s: &mut Shots) {
     s.shot("04-list").await;
     s.act(|v, _| v.model.set_view_mode(ViewMode::Map)).await;
     s.shot("05-map").await;
+    s.act(|v, cx| v.run(Command::Toggle(Toggle::Details), cx))
+        .await;
+    s.shot("06-details-hidden").await;
+    s.act(|v, cx| {
+        v.settings.tree_width = 341.;
+        v.run(Command::Toggle(Toggle::Details), cx);
+        v.toggle_report(cx);
+    })
+    .await;
+    s.shot("07-details-beside-report").await;
+    s.act(|v, cx| {
+        v.toggle_report(cx);
+        v.technical_open = true;
+        v.model.set_view_mode(ViewMode::Split);
+    })
+    .await;
+    s.shot("08-details-technical").await;
 }
 
 async fn analysis(s: &mut Shots) {
@@ -256,10 +291,19 @@ fn capture_views() {
     gpui_platform::application().run(move |cx: &mut App| {
         let fonts = FONT_FILES.iter().map(|font| Cow::Borrowed(*font)).collect();
         cx.text_system().add_fonts(fonts).unwrap();
+        // On the second monitor, or outside the desktop when there is only one.
+        let primary = cx.primary_display().map(|d| d.id());
+        let origin = cx
+            .displays()
+            .iter()
+            .find(|d| Some(d.id()) != primary)
+            .map_or(point(px(-10000.), px(-10000.)), |d| {
+                d.bounds().origin + point(px(40.), px(40.))
+            });
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(-10000.), px(-10000.)),
+                    origin,
                     size: size(px(width), px(height)),
                 })),
                 focus: false,

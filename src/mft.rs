@@ -1421,12 +1421,12 @@ impl<V: VolumeIo> MftStream<V> {
         let mut raw = vec![0u8; raw_len];
         volume
             .read_aligned(start_offset, &mut raw)
-            .map_err(|error| MftError::Io(format!("odczyt rekordu 0 $MFT: {error}")))?;
+            .map_err(|error| MftError::Io(format!("reading record 0 of $MFT: {error}")))?;
         let record0 = parse_record(&raw[..record_size], geometry.bytes_per_sector)
-            .map_err(|defect| MftError::Corrupt(format!("rekord 0 $MFT: {defect:?}")))?;
+            .map_err(|defect| MftError::Corrupt(format!("record 0 of $MFT: {defect:?}")))?;
         if record0.is_extension() {
             return Err(MftError::Corrupt(
-                "rekord 0 $MFT jest rekordem rozszerzeń".into(),
+                tr!("$MFT record 0 is an extension record").into(),
             ));
         }
 
@@ -1436,7 +1436,7 @@ impl<V: VolumeIo> MftStream<V> {
             let list_attr = attributes
                 .iter()
                 .find(|attr| attr.kind == ATTR_ATTRIBUTE_LIST && attr.name.is_empty())
-                .ok_or_else(|| MftError::Corrupt("brak atrybutu $ATTRIBUTE_LIST w $MFT".into()))?;
+                .ok_or_else(|| MftError::Corrupt("$MFT has no $ATTRIBUTE_LIST attribute".into()))?;
             let list_value = if list_attr.resident {
                 list_attr.value.clone()
             } else {
@@ -1451,20 +1451,22 @@ impl<V: VolumeIo> MftStream<V> {
                     io::ErrorKind::InvalidData
                     | io::ErrorKind::InvalidInput
                     | io::ErrorKind::UnexpectedEof => {
-                        MftError::Corrupt(format!("$ATTRIBUTE_LIST rekordu $MFT: {error}"))
+                        MftError::Corrupt(format!("$ATTRIBUTE_LIST of the $MFT record: {error}"))
                     }
-                    _ => MftError::Io(format!("odczyt $ATTRIBUTE_LIST rekordu $MFT: {error}")),
+                    _ => MftError::Io(format!(
+                        "reading $ATTRIBUTE_LIST of the $MFT record: {error}"
+                    )),
                 })?
             };
             let entries = parse_attribute_list(&list_value).map_err(|()| {
-                MftError::Corrupt("uszkodzony $ATTRIBUTE_LIST rekordu $MFT".into())
+                MftError::Corrupt("damaged $ATTRIBUTE_LIST of the $MFT record".into())
             })?;
             let mut extensions: Vec<(u64, u16)> = Vec::new();
             for entry in &entries {
                 if entry.record_number() == 0 {
                     if entry.sequence() != record0.sequence {
                         return Err(MftError::Corrupt(
-                            "nieaktualny wpis $ATTRIBUTE_LIST $MFT".into(),
+                            "outdated $ATTRIBUTE_LIST entry of $MFT".into(),
                         ));
                     }
                     continue;
@@ -1475,7 +1477,7 @@ impl<V: VolumeIo> MftStream<V> {
                 {
                     Some((_, sequence)) if *sequence != entry.sequence() => {
                         return Err(MftError::Corrupt(
-                            "niespójne sekwencje w $ATTRIBUTE_LIST $MFT".into(),
+                            tr!("inconsistent sequences in $ATTRIBUTE_LIST of $MFT").into(),
                         ));
                     }
                     Some(_) => {}
@@ -1494,32 +1496,39 @@ impl<V: VolumeIo> MftStream<V> {
                     &mut scratch,
                 )
                 .map_err(|error| {
-                    MftError::Io(format!(
-                        "odczyt rekordu rozszerzeń $MFT {extension_number}: {error}"
+                    MftError::Io(tr!(
+                        "reading $MFT extension record {0}: {1}",
+                        extension_number,
+                        error
                     ))
                 })?;
                 if !ok {
-                    return Err(MftError::Corrupt(format!(
-                        "nie można odczytać rekordu rozszerzeń $MFT {extension_number}"
+                    return Err(MftError::Corrupt(tr!(
+                        "cannot read $MFT extension record {0}",
+                        extension_number
                     )));
                 }
                 let extension =
                     parse_record(&buffer, geometry.bytes_per_sector).map_err(|defect| {
-                        MftError::Corrupt(format!(
-                            "rekord rozszerzeń $MFT {extension_number}: {defect:?}"
+                        MftError::Corrupt(tr!(
+                            "$MFT extension record {0}: {1}",
+                            extension_number,
+                            format_args!("{defect:?}")
                         ))
                     })?;
                 match extension.base_reference() {
                     Some((base, sequence)) if base == 0 && sequence == record0.sequence => {}
                     _ => {
-                        return Err(MftError::Corrupt(format!(
-                            "rekord rozszerzeń $MFT {extension_number} wskazuje inny rekord bazowy"
+                        return Err(MftError::Corrupt(tr!(
+                            "$MFT extension record {0} points to a different base record",
+                            extension_number
                         )));
                     }
                 }
                 if extension.sequence != extension_sequence {
-                    return Err(MftError::Corrupt(format!(
-                        "nieaktualny rekord rozszerzeń $MFT {extension_number}"
+                    return Err(MftError::Corrupt(tr!(
+                        "outdated $MFT extension record {0}",
+                        extension_number
                     )));
                 }
                 for attribute in extension.attributes {
@@ -1804,17 +1813,11 @@ fn extract_record(record_number: u64, record: &FileRecord, attributes: &[Attribu
             None => issues += 1,
         }
     }
-    let has_win32_name = parsed
-        .iter()
-        .any(|(_, value)| matches!(value.namespace, 1 | 3));
     let mut links = Vec::new();
     for (attr_index, value) in parsed {
-        let keep = match value.namespace {
-            1 | 3 => true,
-            0 => !has_win32_name,
-            _ => false,
-        };
-        if !keep {
+        // Hard links made by a program are POSIX names, also next to a Win32
+        // name. Only the DOS name repeats a link that is already listed.
+        if value.namespace == 2 {
             continue;
         }
         if value.name == [u16::from(b'.')] || value.name == [u16::from(b'.'), u16::from(b'.')] {
@@ -1892,26 +1895,26 @@ fn resolve_attributes<S: RecordSource + ?Sized>(
     }
     let sector = source.bytes_per_sector();
     for (extension_number, extension_sequence) in extension_order {
-        let extension = if let Some(record) = cached(extension_number) {
-            record
-        } else {
-            let ok = source
-                .read_extension(extension_number, scratch)
-                .map_err(|_| AttrListError::Io)?;
-            if !ok {
-                return Err(AttrListError::Missing);
+        let fits = |extension: &FileRecord| {
+            extension.base_reference() == Some((record_number, record.sequence))
+                && extension.sequence == extension_sequence
+        };
+        // A remembered record may have been reused since, so ask the disk then.
+        let extension = match cached(extension_number).filter(fits) {
+            Some(record) => record,
+            None => {
+                let ok = source
+                    .read_extension(extension_number, scratch)
+                    .map_err(|_| AttrListError::Io)?;
+                if !ok {
+                    return Err(AttrListError::Missing);
+                }
+                parse_record(scratch, sector)
+                    .ok()
+                    .filter(fits)
+                    .ok_or(AttrListError::Mismatch)?
             }
-            parse_record(scratch, sector).map_err(|_| AttrListError::Mismatch)?
         };
-        let Some((base_number, base_sequence)) = extension.base_reference() else {
-            return Err(AttrListError::Mismatch);
-        };
-        if base_number != record_number
-            || base_sequence != record.sequence
-            || extension.sequence != extension_sequence
-        {
-            return Err(AttrListError::Mismatch);
-        }
         for attribute in extension.attributes {
             if attribute.kind == ATTR_ATTRIBUTE_LIST {
                 continue;
@@ -2331,7 +2334,7 @@ impl MftError {
                 message.clone()
             }
             Self::AccessDenied => {
-                "Skan MFT wymaga uprawnień administratora — uruchom jako administrator".into()
+                tr!("An MFT scan needs administrator rights — run as administrator").into()
             }
         }
     }
@@ -2374,7 +2377,7 @@ pub fn parse_drive_argument(argument: &OsStr) -> Result<DriveLetter, String> {
     let units: Vec<u16> = argument.encode_wide().collect();
     if units.len() < 2 {
         return Err(format!(
-            "nieprawidłowy wolumen dla --mft: {} (oczekiwano np. E: lub E:\\)",
+            "wrong volume for --mft: {} (expected E: or E:\\)",
             argument.to_string_lossy()
         ));
     }
@@ -2385,7 +2388,7 @@ pub fn parse_drive_argument(argument: &OsStr) -> Result<DriveLetter, String> {
         (first as u8) - b'a' + b'A'
     } else {
         return Err(format!(
-            "nieprawidłowy wolumen dla --mft: {} (oczekiwano np. E: lub E:\\)",
+            "wrong volume for --mft: {} (expected E: or E:\\)",
             argument.to_string_lossy()
         ));
     };
@@ -2394,7 +2397,7 @@ pub fn parse_drive_argument(argument: &OsStr) -> Result<DriveLetter, String> {
         || (units.len() > 2 && units[2] != u16::from(b'\\') && units[2] != u16::from(b'/'))
     {
         return Err(format!(
-            "nieprawidłowy wolumen dla --mft: {} (oczekiwano np. E: lub E:\\)",
+            "wrong volume for --mft: {} (expected E: or E:\\)",
             argument.to_string_lossy()
         ));
     }
@@ -2434,7 +2437,7 @@ fn open_volume(letter: DriveLetter, overlapped: bool) -> Result<OwnedHandle, Mft
     let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
     if !matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE) {
         return Err(MftError::Unsupported(
-            "MFT obsługuje tylko lokalne wolumeny NTFS (dyski stałe lub wymienne)".into(),
+            tr!("MFT supports only local NTFS volumes (fixed or removable drives)").into(),
         ));
     }
     let mut filesystem = [0u16; 32];
@@ -2470,8 +2473,8 @@ fn open_volume(letter: DriveLetter, overlapped: bool) -> Result<OwnedHandle, Mft
         .unwrap_or(filesystem.len());
     let filesystem = String::from_utf16_lossy(&filesystem[..end]);
     if !filesystem.eq_ignore_ascii_case("NTFS") {
-        return Err(MftError::Unsupported(format!(
-            "MFT obsługuje tylko wolumeny NTFS ({} ma system plików: {})",
+        return Err(MftError::Unsupported(tr!(
+            "MFT supports only NTFS volumes ({0} uses the file system: {1})",
             letter.volume_name(),
             if filesystem.is_empty() {
                 "nieznany"
@@ -2503,7 +2506,7 @@ fn open_volume(letter: DriveLetter, overlapped: bool) -> Result<OwnedHandle, Mft
             return Err(MftError::AccessDenied);
         }
         return Err(MftError::Io(format!(
-            "otwarcie wolumenu {}: {error}",
+            "opening volume {}: {error}",
             letter.volume_name()
         )));
     }
@@ -2551,7 +2554,8 @@ fn query_geometry(handle: &OwnedHandle) -> Result<VolumeGeometry, MftError> {
                 if code == WIN32_ERROR_INVALID_FUNCTION || code == WIN32_ERROR_NOT_SUPPORTED =>
             {
                 MftError::Unsupported(
-                    "wolumen nie obsługuje FSCTL_GET_NTFS_VOLUME_DATA (to nie jest NTFS)".into(),
+                    tr!("the volume does not support FSCTL_GET_NTFS_VOLUME_DATA (it is not NTFS)")
+                        .into(),
                 )
             }
             _ => MftError::Io(format!("FSCTL_GET_NTFS_VOLUME_DATA: {error}")),
@@ -2565,7 +2569,7 @@ fn query_geometry(handle: &OwnedHandle) -> Result<VolumeGeometry, MftError> {
         data.MftValidDataLength,
         data.NumberSectors,
     )
-    .map_err(|detail| MftError::Unsupported(format!("nieprawidłowe dane wolumenu NTFS: {detail}")))
+    .map_err(|detail| MftError::Unsupported(tr!("invalid NTFS volume data: {0}", detail)))
 }
 
 // A 1 MiB batch holds at most 1024 names of 255 UTF-16 units. Even a
@@ -2583,6 +2587,8 @@ enum Parsed {
     },
     Full(Box<FullRecord>),
     Free,
+    /// A file whose attributes lie in records that come later.
+    Later,
     Invalid,
 }
 
@@ -2704,7 +2710,14 @@ struct Batch {
     read: Duration,
     parse: Duration,
     lists: Vec<usize>,
+    extensions: Vec<usize>,
 }
+
+/// Extension records remembered until the end of the scan. Past the limit a
+/// record is read from the disk again when needed.
+const EXTENSIONS_KEPT: usize = if cfg!(test) { 2 } else { 1 << 18 };
+/// Files with an attribute list that join the tree under one lock.
+const LATER_CHUNK: usize = if cfg!(test) { 2 } else { 4096 };
 
 impl<V: VolumeIo> MftStream<V> {
     // Prefetch only a single contiguous transfer. Fragmented and sparse
@@ -2757,6 +2770,7 @@ impl<V: VolumeIo> MftStream<V> {
         batch.names.clear();
         batch.slots.clear();
         batch.lists.clear();
+        batch.extensions.clear();
         for (i, raw) in data.chunks_exact_mut(size).enumerate() {
             let pos = offset + (i * size) as u64;
             if !mapped && !Self::mapped(&self.extents, cluster, pos, size as u64) {
@@ -2765,10 +2779,17 @@ impl<V: VolumeIo> MftStream<V> {
             }
             batch.slots.push(
                 match parse_slot(pos / size as u64, raw, sector, &mut batch.names) {
-                    Ok(Parsed::Full(full)) => {
-                        if !full.record.is_extension()
-                            && has_attribute_list(&full.record.attributes)
-                        {
+                    Ok(Parsed::Full(mut full)) => {
+                        // The tree needs sizes, not places on the disk. A
+                        // fragmented file would keep thousands of runs in memory.
+                        for attr in &mut full.record.attributes {
+                            if attr.kind != ATTR_ATTRIBUTE_LIST {
+                                attr.runs = Vec::new();
+                            }
+                        }
+                        if full.record.is_extension() {
+                            batch.extensions.push(i);
+                        } else if has_attribute_list(&full.record.attributes) {
                             batch.lists.push(i);
                         }
                         Parsed::Full(full)
@@ -2864,6 +2885,7 @@ impl Builder {
                 }
                 Parsed::Full(record) => apply_full(self, first + i as u64, *record),
                 Parsed::Free => self.stats.free += 1,
+                Parsed::Later => {}
                 Parsed::Invalid => {
                     self.stats.invalid += 1;
                     self.stats.issues += 1;
@@ -3193,105 +3215,178 @@ fn pipeline_with_workers<V: VolumeIo, W: VolumeIo>(
         // Keep only parsed batches. Look ahead at most 16 MiB of logical
         // MFT data, and only for blocks containing attribute lists.
         let mut ahead = std::collections::VecDeque::new();
+        // The scan passes every extension record anyway, so files wait for
+        // theirs until the end instead of one random read each. Directories
+        // cannot wait: their children need them.
+        let mut kept = HashMap::new();
+        let mut later = Vec::new();
         let mut scratch = vec![0; stream.record_size()];
         let per_block = STREAM_BLOCK / u64::from(geometry.record_size);
         let mut received = 0u64;
-        'consume: for block in 0..blocks {
-            if cancelled() {
-                builder.stats.cancelled = true;
-                builder.gap_root = true;
-                break;
-            }
-            let mut receive = |number: u64| -> io::Result<Batch> {
-                let start = Instant::now();
-                let batch = lanes[number as usize % workers]
-                    .0
-                    .recv()
-                    .map_err(|_| io::Error::other("MFT worker disconnected"))??;
-                timings.wait += start.elapsed();
-                if timings.first.is_zero() {
-                    timings.first = began.elapsed();
+        let outcome = 'consume: {
+            for block in 0..blocks {
+                if cancelled() {
+                    builder.stats.cancelled = true;
+                    builder.gap_root = true;
+                    break;
                 }
-                timings.read += batch.read;
-                timings.parse += batch.parse;
-                Ok(batch)
-            };
-            let mut batch = if let Some(batch) = ahead.pop_front() {
-                batch
-            } else {
-                received += 1;
-                receive(block)?
-            };
-            let first = block * per_block;
-            if !batch.lists.is_empty() {
-                while received < blocks && ahead.len() < 16 {
-                    if cancelled() {
-                        builder.stats.cancelled = true;
-                        builder.gap_root = true;
-                        break 'consume;
+                let mut receive = |number: u64| -> io::Result<Batch> {
+                    let start = Instant::now();
+                    let batch = lanes[number as usize % workers]
+                        .0
+                        .recv()
+                        .map_err(|_| io::Error::other("MFT worker disconnected"))??;
+                    timings.wait += start.elapsed();
+                    if timings.first.is_zero() {
+                        timings.first = began.elapsed();
                     }
-                    ahead.push_back(receive(received)?);
+                    timings.read += batch.read;
+                    timings.parse += batch.parse;
+                    Ok(batch)
+                };
+                let mut batch = if let Some(batch) = ahead.pop_front() {
+                    batch
+                } else {
                     received += 1;
-                }
-                let start = Instant::now();
-                for &i in &batch.lists {
-                    let Parsed::Full(mut full) =
-                        std::mem::replace(&mut batch.slots[i], Parsed::Invalid)
-                    else {
-                        unreachable!()
-                    };
-                    full.resolve(first + i as u64, stream, &mut scratch, |index| {
-                        let hit = index.checked_sub(first).and_then(|relative| {
-                            let delta = relative / per_block;
-                            let window = if delta == 0 {
-                                &batch
-                            } else {
-                                ahead.get((delta - 1) as usize)?
-                            };
-                            match window.slots.get((relative % per_block) as usize)? {
-                                Parsed::Full(record) if record.record.is_extension() => {
-                                    Some(record.record.clone())
-                                }
-                                _ => None,
-                            }
-                        });
-                        if hit.is_some() {
-                            timings.extension_hits += 1;
-                        } else {
-                            timings.extension_reads += 1;
-                        }
-                        hit
-                    });
-                    batch.slots[i] = Parsed::Full(full);
-                }
-                timings.resolve += start.elapsed();
-            }
-            let start = Instant::now();
-            if let Some(shared) = live {
-                let mut data = shared.write().unwrap_or_else(|e| e.into_inner());
-                data.blocked_ms += start.elapsed().as_secs_f64() * 1000.0;
-                std::mem::swap(&mut builder.tree, &mut data.tree);
-                builder.apply_batch(first, &mut batch);
-                std::mem::swap(&mut builder.tree, &mut data.tree);
-                if published.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
-                    data.tree.finalize();
-                    data.mft_progress = (((block + 1) * 100 / blocks).min(99)) as u8;
-                    data.publish_mft();
-                    if data.known_bytes > 0 {
-                        published = Some(Instant::now());
+                    match receive(block) {
+                        Ok(batch) => batch,
+                        Err(e) => break 'consume Err(e),
+                    }
+                };
+                let first = block * per_block;
+                for &i in &batch.extensions {
+                    if let Parsed::Full(full) = &batch.slots[i]
+                        && kept.len() < EXTENSIONS_KEPT
+                    {
+                        kept.insert(first + i as u64, full.record.clone());
                     }
                 }
-            } else {
-                builder.apply_batch(first, &mut batch);
+                batch.lists.retain(|&i| {
+                    let slot = &mut batch.slots[i];
+                    let wait = first + i as u64 >= 16
+                        && matches!(slot, Parsed::Full(full) if !full.record.is_dir());
+                    if wait && let Parsed::Full(full) = std::mem::replace(slot, Parsed::Later) {
+                        later.push((first + i as u64, full));
+                    }
+                    !wait
+                });
+                if !batch.lists.is_empty() {
+                    while received < blocks && ahead.len() < 16 {
+                        if cancelled() {
+                            builder.stats.cancelled = true;
+                            builder.gap_root = true;
+                            break 'consume Ok(());
+                        }
+                        match receive(received) {
+                            Ok(batch) => ahead.push_back(batch),
+                            Err(e) => break 'consume Err(e),
+                        }
+                        received += 1;
+                    }
+                    let start = Instant::now();
+                    for &i in &batch.lists {
+                        let Parsed::Full(mut full) =
+                            std::mem::replace(&mut batch.slots[i], Parsed::Invalid)
+                        else {
+                            unreachable!()
+                        };
+                        full.resolve(first + i as u64, stream, &mut scratch, |index| {
+                            let hit = kept.remove(&index).or_else(|| {
+                                let relative = index.checked_sub(first)?;
+                                let delta = relative / per_block;
+                                let window = if delta == 0 {
+                                    &batch
+                                } else {
+                                    ahead.get((delta - 1) as usize)?
+                                };
+                                match window.slots.get((relative % per_block) as usize)? {
+                                    Parsed::Full(record) if record.record.is_extension() => {
+                                        Some(record.record.clone())
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            if hit.is_some() {
+                                timings.extension_hits += 1;
+                            } else {
+                                timings.extension_reads += 1;
+                            }
+                            hit
+                        });
+                        batch.slots[i] = Parsed::Full(full);
+                    }
+                    timings.resolve += start.elapsed();
+                }
+                let start = Instant::now();
+                if let Some(shared) = live {
+                    let mut data = shared.write().unwrap_or_else(|e| e.into_inner());
+                    data.blocked_ms += start.elapsed().as_secs_f64() * 1000.0;
+                    std::mem::swap(&mut builder.tree, &mut data.tree);
+                    builder.apply_batch(first, &mut batch);
+                    std::mem::swap(&mut builder.tree, &mut data.tree);
+                    if published.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+                        data.tree.finalize();
+                        data.mft_progress = (((block + 1) * 100 / blocks).min(99)) as u8;
+                        data.publish_mft();
+                        if data.known_bytes > 0 {
+                            published = Some(Instant::now());
+                        }
+                    }
+                } else {
+                    builder.apply_batch(first, &mut batch);
+                }
+                timings.build += start.elapsed();
+                let _ = lanes[block as usize % workers].1.try_send(batch);
+                if builder.stopped {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        // A cancelled or broken scan still shows the files it has passed, with
+        // what their first record says and without another read.
+        let mut later = later.into_iter().peekable();
+        while later.peek().is_some() && !builder.stopped {
+            let start = Instant::now();
+            let mut chunk: Vec<_> = later.by_ref().take(LATER_CHUNK).collect();
+            for (index, full) in &mut chunk {
+                if !builder.stats.cancelled && cancelled() {
+                    builder.stats.cancelled = true;
+                    builder.gap_root = true;
+                }
+                if builder.stats.cancelled || outcome.is_err() {
+                    full.list_failed = true;
+                    continue;
+                }
+                full.resolve(*index, stream, &mut scratch, |index| {
+                    let hit = kept.remove(&index);
+                    if hit.is_some() {
+                        timings.extension_hits += 1;
+                    } else {
+                        timings.extension_reads += 1;
+                    }
+                    hit
+                });
+            }
+            timings.resolve += start.elapsed();
+            let start = Instant::now();
+            let mut data = live.map(|shared| shared.write().unwrap_or_else(|e| e.into_inner()));
+            if let Some(data) = data.as_mut() {
+                std::mem::swap(&mut builder.tree, &mut data.tree);
+            }
+            for (index, full) in chunk {
+                if builder.stopped {
+                    break;
+                }
+                apply_full(&mut builder, index, *full);
+            }
+            if let Some(data) = data.as_mut() {
+                std::mem::swap(&mut builder.tree, &mut data.tree);
             }
             timings.build += start.elapsed();
-            let _ = lanes[block as usize % workers].1.try_send(batch);
-            if builder.stopped {
-                break;
-            }
         }
         // Dropping receivers releases blocked producers before scope joins.
-        Ok(())
+        outcome
     })?;
     let start = Instant::now();
     let mut guard = live.map(|shared| shared.write().unwrap_or_else(|e| e.into_inner()));
@@ -3361,7 +3456,7 @@ pub(crate) fn benchmark_ram(
         raw.clear();
         for _ in 0..192 {
             if cancelled() {
-                return Err(MftError::Io("anulowano benchmark".into()));
+                return Err(MftError::Io("benchmark canceled".into()));
             }
             if offset >= geo.mft_valid_data_length {
                 break;
@@ -3399,7 +3494,7 @@ pub(crate) fn benchmark_ram(
         });
         parallel += start.elapsed();
         if counts != other {
-            return Err(MftError::Io("rozbieżne wyniki parsera".into()));
+            return Err(MftError::Io("parser results differ".into()));
         }
         for (n, v) in totals.iter_mut().zip(counts) {
             *n += v;
@@ -3475,7 +3570,7 @@ pub(crate) fn benchmark_read(
     let start = Instant::now();
     for (i, &(pos, len)) in ranges.iter().enumerate() {
         if cancelled() {
-            return Err(MftError::Io("anulowano benchmark".into()));
+            return Err(MftError::Io("benchmark canceled".into()));
         }
         let slot = &mut slots[i % depth];
         slot.finish().map_err(err)?;
@@ -3531,7 +3626,7 @@ pub(crate) fn scan(
             AsyncVolume::new(handle, geometry.bytes_per_sector)
         })
     }
-    .map_err(|error| MftError::Io(format!("skan MFT: {error}")))?;
+    .map_err(|error| MftError::Io(format!("MFT scan: {error}")))?;
     Ok(MftReport {
         volume: volume_name,
         timings,
@@ -4285,7 +4380,8 @@ mod tests {
     #[test]
     fn file_name_namespaces_and_hardlinks_are_selected() {
         let parent_seq = 5;
-        // Windows and DOS names: keep 1 and 3, drop 0 and 2.
+        // A DOS name repeats a Win32 one. Every other name is a link of its own,
+        // also a POSIX one, which is what CreateHardLink writes.
         let bytes = RecordBuilder::new(1024, SEC)
             .attr(attr_standard_info(0x20))
             .attr(attr_file_name(5, parent_seq, "SHORT~1", 2))
@@ -4304,13 +4400,14 @@ mod tests {
             vec![
                 "Long Name".encode_utf16().collect::<Vec<_>>(),
                 "BothName".encode_utf16().collect::<Vec<_>>(),
+                "posix".encode_utf16().collect::<Vec<_>>(),
             ]
         );
         assert_eq!(extracted.issues, 0);
         assert_eq!(extracted.links[0].parent_record, 5);
         assert_eq!(extracted.links[0].parent_sequence, parent_seq);
 
-        // Without a Win32 name, the POSIX name is kept.
+        // The same without a Win32 name.
         let bytes = RecordBuilder::new(1024, SEC)
             .attr(attr_standard_info(0x20))
             .attr(attr_file_name(5, parent_seq, "SHORT~1", 2))
@@ -5244,8 +5341,8 @@ mod tests {
                 .build(),
         );
         put(1026, vec![42; 1024]);
-        // A previous block has left the lookahead window. This must fall
-        // back to the mapped read and use the same reference checks.
+        // An extension before its file is remembered. The one of record 17 is
+        // over the limit of the test and has to be read from the disk.
         put(
             23,
             RecordBuilder::new(1024, SEC)
@@ -5341,8 +5438,10 @@ mod tests {
             tree.dir_stats(tree.root()),
             reference.dir_stats(reference.root())
         );
+        // Files with an attribute list join the tree last, so compare sorted.
         let children = |tree: &Tree| {
-            tree.children(tree.root())
+            let mut children = tree
+                .children(tree.root())
                 .map(|id| {
                     (
                         tree.name(id).to_vec(),
@@ -5351,7 +5450,9 @@ mod tests {
                         tree.file_bytes(id),
                     )
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            children.sort();
+            children
         };
         assert_eq!(children(&tree), children(&reference));
         let shared =
@@ -5388,6 +5489,171 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    /// Runs the pipeline over records placed in an otherwise empty MFT.
+    fn scan_image(
+        blocks: u64,
+        records: Vec<(u64, Vec<u8>)>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> (Vec<String>, BuildStats, Timings) {
+        let len = blocks * STREAM_BLOCK;
+        let mut image = vec![0; len as usize];
+        for (index, data) in records {
+            let at = index as usize * 1024;
+            image[at..at + 1024].copy_from_slice(&data);
+        }
+        let extents = vec![Extent {
+            vcn: 0,
+            lcn: Some(0),
+            clusters: len / 512,
+        }];
+        let mut stream = mapping_stream(SEC, SEC, 1024, 0, len, len, extents, image.clone());
+        let image = std::sync::Arc::new(image);
+        let (tree, stats, timings) = pipeline(&mut stream, cancelled, |_| {
+            Ok(MemVolume {
+                sector: SEC,
+                data: image.to_vec(),
+            })
+        })
+        .unwrap();
+        fn walk(tree: &Tree, dir: NodeId, at: &str, out: &mut Vec<String>) {
+            for id in tree.children(dir) {
+                let path = format!("{at}/{}", String::from_utf16_lossy(tree.name(id)));
+                if tree.is_dir(id) {
+                    walk(tree, id, &path, out);
+                }
+                out.push(path);
+            }
+        }
+        let mut paths = Vec::new();
+        walk(&tree, tree.root(), "", &mut paths);
+        paths.sort();
+        (paths, stats, timings)
+    }
+
+    /// A record whose name lies in the extension record `extension`.
+    fn listed(extension: u64, folder: bool) -> Vec<u8> {
+        let mut record = RecordBuilder::new(1024, SEC);
+        if folder {
+            record = record.directory();
+        }
+        record
+            .attr(attr_standard_info(0x20))
+            .attr(attr_attribute_list(&[attr_list_entry(
+                ATTR_FILE_NAME,
+                "",
+                0,
+                file_ref(extension, 1),
+            )]))
+            .build()
+    }
+
+    fn name_of(base: u64, parent: u64, name: &str) -> Vec<u8> {
+        RecordBuilder::new(1024, SEC)
+            .sequence(1)
+            .base_ref(base, 1)
+            .attr(attr_file_name(parent, 1, name, 0))
+            .build()
+    }
+
+    #[test]
+    fn directories_with_extensions_before_near_and_far_keep_their_files() {
+        let far = 18 * 1024 + 7;
+        let child = |parent, name| {
+            RecordBuilder::new(1024, SEC)
+                .attr(attr_file_name(parent, 1, name, 1))
+                .attr(attr_data_resident(b"abc"))
+                .build()
+        };
+        let records = vec![
+            (5, root_record(1)),
+            // The extension comes first, in the same reach, or past it.
+            (20, name_of(1030, 5, "before")),
+            (1030, listed(20, true)),
+            (1031, child(1030, "a")),
+            (1032, listed(2050, true)),
+            (2050, name_of(1032, 5, "near")),
+            (1033, child(1032, "b")),
+            (1034, listed(far, true)),
+            (far, name_of(1034, 5, "far")),
+            (1035, child(1034, "c")),
+            // Files: one in a folder, one in a folder that does not exist.
+            (1036, listed(2051, false)),
+            (2051, name_of(1036, 1034, "late")),
+            (1037, listed(2052, false)),
+            (2052, name_of(1037, 999, "lost")),
+        ];
+        let (paths, stats, timings) = scan_image(20, records.clone(), &|| false);
+        let expected = [
+            "/before",
+            "/before/a",
+            "/far",
+            "/far/c",
+            "/far/late",
+            "/near",
+            "/near/b",
+        ];
+        assert_eq!(paths, expected);
+        assert_eq!((stats.orphans, stats.attr_list), (1, 5));
+        assert!(timings.extension_reads > 0 && timings.extension_hits > 0);
+
+        // Stops inside the lookahead of the first folder.
+        let calls = Cell::new(0);
+        let stop_at = |at| {
+            calls.set(0);
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                calls.get() >= at
+            }
+        };
+        let (_, stats, _) = scan_image(20, records.clone(), &stop_at(4));
+        assert!(stats.cancelled);
+    }
+
+    #[test]
+    fn a_cancelled_scan_keeps_the_files_it_has_passed() {
+        let both = RecordBuilder::new(1024, SEC)
+            .sequence(1)
+            .attr(attr_file_name(5, 1, "base.vhdx", 1))
+            .attr(attr_attribute_list(&[
+                attr_list_entry(ATTR_FILE_NAME, "", 0, file_ref(16, 1)),
+                attr_list_entry(ATTR_FILE_NAME, "", 0, file_ref(17, 1)),
+            ]))
+            .build();
+        let records = vec![
+            (5, root_record(1)),
+            (16, both),
+            (17, name_of(16, 5, "second name")),
+        ];
+        let (paths, stats, _) = scan_image(1, records.clone(), &|| false);
+        assert_eq!(paths, ["/base.vhdx", "/second name"]);
+        assert!(!stats.cancelled);
+        // The first question is before the only block, the second one after it.
+        let calls = Cell::new(0);
+        let (paths, stats, timings) = scan_image(1, records, &|| {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        });
+        assert_eq!(paths, ["/base.vhdx"]);
+        assert!(stats.cancelled);
+        assert_eq!((timings.extension_hits, timings.extension_reads), (0, 0));
+    }
+
+    #[test]
+    fn a_reused_remembered_extension_is_read_again() {
+        let mut source = MemRecords::new(2, &[(1, name_of(20, 5, "fresh"))]);
+        let base = parse_record(&listed(1, false), SEC).unwrap();
+        let stale = parse_record(&name_of(21, 5, "stale"), SEC).unwrap();
+        let mut scratch = vec![0; 1024];
+        let Ok(attributes) = resolve_attributes(20, &base, &mut source, &mut scratch, |_| {
+            Some(stale.clone())
+        }) else {
+            panic!("the record on the disk is right");
+        };
+        let links = extract_record(20, &base, &attributes).links;
+        assert_eq!(String::from_utf16_lossy(&links[0].name), "fresh");
     }
 
     #[test]

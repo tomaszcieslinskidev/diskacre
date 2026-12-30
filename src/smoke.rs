@@ -162,8 +162,8 @@ impl SmokeView {
         let choices = [(500usize, "1"), (2_000usize, "2"), (5_000usize, "3")];
         let mut buttons: Vec<Stateful<Div>> = Vec::with_capacity(choices.len());
         for (index, (count, key)) in choices.into_iter().enumerate() {
-            let label = format!("{} kafli", format_count(count));
-            let aria = format!("Pokaż {} kafli (klawisz {key})", format_count(count));
+            let label = format!("{} tiles", format_count(count));
+            let aria = format!("Show {} tiles (key {key})", format_count(count));
             buttons.push(
                 div()
                     .id(("smoke-choice", index))
@@ -188,15 +188,15 @@ impl SmokeView {
             .flex()
             .flex_col()
             .gap_4()
-            .child(div().text_2xl().child("Syntetyczny smoke canvas"))
+            .child(div().text_2xl().child("Synthetic smoke canvas"))
             .child(
                 div()
                     .text_color(rgb(MUTED))
-                    .child(format!("Skala: {scale_percent}%")),
+                    .child(format!("Scale: {scale_percent}%")),
             )
             .child(
                 div().text_sm().text_color(rgb(MUTED)).child(
-                    "Wybierz liczbę kafli: kliknij przycisk, naciśnij 1/2/3 albo Tab i Enter.",
+                    "Choose the number of tiles: click a button, press 1/2/3 or Tab and Enter.",
                 ),
             )
             .child(div().flex().gap_3().children(buttons))
@@ -222,9 +222,9 @@ impl SmokeView {
         let hit_text = match hit {
             Some(index) => {
                 let (x, y) = rects.get(index).map_or((0.0, 0.0), |rect| (rect.0, rect.1));
-                format!("Trafiono kafel #{index} ({x:.0}, {y:.0})")
+                format!("Hit tile #{index} ({x:.0}, {y:.0})")
             }
-            None => "Kliknij kafel, aby go zaznaczyć. Esc wraca do menu.".into(),
+            None => "Click a tile to select it. Esc returns to the menu.".into(),
         };
         let mut canvas = div()
             .relative()
@@ -278,27 +278,27 @@ impl SmokeView {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(div().text_xl().child("Syntetyczny canvas"))
+                    .child(div().text_xl().child("Synthetic canvas"))
                     .child(
                         div()
                             .text_color(rgb(MUTED))
-                            .child(format!("Kafle: {count}")),
+                            .child(format!("Tiles: {count}")),
                     )
                     .child(
                         div()
                             .text_color(rgb(MUTED))
-                            .child(format!("Skala: {scale_percent}%")),
+                            .child(format!("Scale: {scale_percent}%")),
                     )
                     .child(
                         div()
                             .text_color(rgb(MUTED))
-                            .child(format!("Kliknięcia: {clicks}")),
+                            .child(format!("Clicks: {clicks}")),
                     )
                     .child(
                         div()
                             .id("smoke-back")
                             .role(Role::Button)
-                            .aria_label("Wróć do menu")
+                            .aria_label("Back to the menu")
                             .track_focus(&self.back_focus)
                             .px_3()
                             .py_1()
@@ -310,7 +310,7 @@ impl SmokeView {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.back_to_menu(window, cx)),
                             )
-                            .child("Wróć"),
+                            .child("Back"),
                     ),
             )
             .child(div().text_sm().text_color(rgb(MUTED)).child(hit_text))

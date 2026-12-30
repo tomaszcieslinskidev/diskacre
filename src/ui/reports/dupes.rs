@@ -101,9 +101,7 @@ impl AppView {
         let state = self.report.as_ref()?.dupes.as_ref()?;
         let lost = state.lost(ids);
         (lost > 0).then(|| {
-            format!(
-                "Zaznaczono wszystkie kopie w grupach: {lost}. Po usunięciu nie zostanie żadna z nich."
-            )
+            tr!("All copies are selected in this many groups: {0}. None of them will remain after deletion.", lost)
         })
     }
 
@@ -122,7 +120,7 @@ impl AppView {
         let token = Arc::new(AtomicBool::new(false));
         let state = State::new(min);
         let progress = state.progress.clone();
-        let mut panel = Panel::new(key, token.clone(), "Identyczne pliki".into());
+        let mut panel = Panel::new(key, token.clone(), tr!("Identical files").into());
         panel.dupes = Some(state);
         self.report = Some(panel);
         let cancel = token.clone();
@@ -196,7 +194,7 @@ impl AppView {
     }
 
     pub(super) fn copy_dupes(&mut self, cx: &mut Context<Self>) {
-        let mut text = String::from("Grupa;Ścieżka;Bajty;Osobny plik\r\n");
+        let mut text = format!("{}\r\n", tr!("Group;Path;Bytes;Separate file"));
         let mut count = 0;
         if let Some(state) = self.report.as_ref().and_then(|p| p.dupes.as_ref())
             && let Some(outcome) = &state.outcome
@@ -218,7 +216,14 @@ impl AppView {
         }
         if count > 0 {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            self.notice = Some(format!("Skopiowano {} wierszy CSV", format_count(count)).into());
+            self.notice = Some(
+                trn!(
+                    count,
+                    "Copied {0} CSV row|Copied {0} CSV rows",
+                    format_count(count)
+                )
+                .into(),
+            );
             cx.notify();
         }
     }
@@ -232,14 +237,17 @@ impl AppView {
         let mut actions = Vec::new();
         if state.outcome.is_some() {
             actions.push(
-                chip("dupes-csv", "Kopiuj CSV", false)
+                chip("dupes-csv", tr!("Copy CSV"), false)
                     .on_click(cx.listener(|v, _, _, cx| v.copy_dupes(cx)))
                     .into_any_element(),
             );
         }
         let head = table::Head {
-            title: "Duplikaty".into(),
-            note: "Pliki o identycznej treści, porównane skrótem SHA-256 całej zawartości".into(),
+            title: tr!("Duplicates").into(),
+            note: tr!(
+                "Files with identical contents, compared by the SHA-256 hash of the whole file"
+            )
+            .into(),
             back: false,
             nav: true,
             actions,
@@ -248,13 +256,13 @@ impl AppView {
         for (i, (value, label)) in MIN_SIZES.into_iter().enumerate() {
             let min = state.min;
             sizes = sizes.child(
-                chip(("dupes-min", i), label, min == value).on_click(cx.listener(
-                    move |v, _, _, cx| {
+                chip(("dupes-min", i), crate::lang::get(label), min == value).on_click(
+                    cx.listener(move |v, _, _, cx| {
                         if min != value {
                             v.find_identical(value, cx);
                         }
-                    },
-                )),
+                    }),
+                ),
             );
         }
         let bar = |left: Div| {
@@ -274,18 +282,18 @@ impl AppView {
             let (stage, done, total) = state.progress.read();
             let ratio = done as f64 / total.max(1) as f64;
             let (text, ratio) = match stage {
-                0 => ("Szukanie plików o równych rozmiarach…".to_owned(), 0.),
+                0 => (tr!("Looking for files of equal size…").to_owned(), 0.),
                 1 => (
-                    format!(
-                        "Porównywanie początku i końca plików: {} z {}",
+                    tr!(
+                        "Comparing the beginnings and ends of files: {0} of {1}",
                         format_count(done),
                         format_count(total)
                     ),
                     ratio,
                 ),
                 _ => (
-                    format!(
-                        "Porównywanie całej zawartości: {} z {}",
+                    tr!(
+                        "Comparing whole contents: {0} of {1}",
                         format_bytes(done.into()),
                         format_bytes(total.into())
                     ),
@@ -306,7 +314,7 @@ impl AppView {
                     div()
                         .text_size(px(12.5))
                         .text_color(color(INK_DIM))
-                        .child("Esc anuluje"),
+                        .child(tr!("Esc cancels")),
                 );
             let content = vec![bar(div()), progress.into_any_element()];
             return self.report_frame(width, head, content, cx);
@@ -317,38 +325,47 @@ impl AppView {
             .gap_x(px(26.))
             .gap_y(px(6.))
             .child(figure(
-                "Do odzyskania",
+                tr!("Reclaimable"),
                 format_bytes(outcome.wasted),
                 if outcome.wasted > 0 { WARNING } else { INK },
             ))
             .child(figure(
-                "Grupy",
+                tr!("Groups"),
                 format_count(outcome.groups.len() as u64),
                 INK,
             ))
-            .child(figure("Porównane", format_count(outcome.candidates), INK))
             .child(figure(
-                "Odczytano",
+                tr!("Compared"),
+                format_count(outcome.candidates),
+                INK,
+            ))
+            .child(figure(
+                tr!("Read"),
                 format_bytes(outcome.hashed_bytes.into()),
                 INK,
             ));
         if outcome.skipped > 0 {
-            figures = figures.child(figure("Pominięte", format_count(outcome.skipped), WARNING));
+            figures = figures.child(figure(
+                tr!("Skipped"),
+                format_count(outcome.skipped),
+                WARNING,
+            ));
         }
         let mut content = vec![bar(figures)];
         let mut limits = Vec::new();
         if outcome.partial {
-            limits.push("Skan nie objął wszystkich plików.".to_owned());
+            limits.push(tr!("The scan did not cover all files.").to_owned());
         }
         if outcome.skipped > 0 {
-            limits
-                .push("Pominięto pliki zablokowane, zmienione lub trzymane w chmurze.".to_owned());
+            limits.push(
+                tr!("Files that are locked, changed or kept in the cloud were skipped.").to_owned(),
+            );
         }
         if outcome.truncated {
-            limits.push("Porównano 2 mln największych plików.".to_owned());
+            limits.push(tr!("The 2 million largest files were compared.").to_owned());
         }
         if outcome.groups.len() > SHOWN {
-            limits.push(format!("Lista pokazuje {SHOWN} pierwszych grup."));
+            limits.push(tr!("The list shows the first {0} groups.", SHOWN));
         }
         if !limits.is_empty() {
             content.push(
@@ -365,8 +382,8 @@ impl AppView {
         if state.lines.is_empty() {
             content.push(
                 empty(
-                    "Brak duplikatów",
-                    "Żadne dwa pliki od wybranego rozmiaru nie mają tej samej zawartości.",
+                    tr!("No duplicates"),
+                    tr!("No two files of the chosen size or larger have the same contents."),
                 )
                 .into_any_element(),
             );
@@ -395,7 +412,7 @@ impl AppView {
         if picked == 0 {
             bottom = bottom
                 .child(
-                    chip("dupes-pick", "Zaznacz nadmiarowe", false)
+                    chip("dupes-pick", tr!("Select extra copies"), false)
                         .on_click(cx.listener(|v, _, _, cx| v.pick_redundant(cx))),
                 )
                 .child(
@@ -404,7 +421,7 @@ impl AppView {
                         .truncate()
                         .text_size(px(12.5))
                         .text_color(color(INK_DIM))
-                        .child("Zostawia najstarszy plik z każdej grupy"),
+                        .child(tr!("Keeps the oldest file of each group")),
                 );
         } else {
             bottom = bottom
@@ -414,18 +431,18 @@ impl AppView {
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(format!(
-                            "Zaznaczono {}, {}",
+                        .child(tr!(
+                            "Selected {0}, {1}",
                             format_count(picked as u64),
                             format_bytes(state.picked_bytes)
                         )),
                 )
                 .child(
-                    chip("dupes-none", "Odznacz", false)
+                    chip("dupes-none", tr!("Deselect"), false)
                         .on_click(cx.listener(|v, _, _, cx| v.clear_dupes(cx))),
                 )
                 .child(
-                    chip("dupes-recycle", "Przenieś do Kosza…", true)
+                    chip("dupes-recycle", tr!("Move to Recycle Bin…"), true)
                         .on_click(cx.listener(|v, _, _, cx| v.recycle_dupes(cx))),
                 );
         }
@@ -457,13 +474,13 @@ impl AppView {
                 Line::Group(g) => {
                     let group = &outcome.groups[g];
                     let text = if group.files < 2 {
-                        format!(
-                            "{} twarde dowiązania do jednego pliku, bez straty miejsca",
+                        tr!(
+                            "{0} hard links to one file, no space is wasted",
                             group.members.len()
                         )
                     } else {
-                        format!(
-                            "{} wpisów, {} osobnych plików",
+                        tr!(
+                            "{0} entries, {1} separate files",
                             group.members.len(),
                             group.files
                         )
@@ -490,7 +507,7 @@ impl AppView {
                                 div()
                                     .flex_none()
                                     .text_color(color(WARNING))
-                                    .child(format!("odzysk {}", format_bytes(group.wasted()))),
+                                    .child(tr!("{0} to reclaim", format_bytes(group.wasted()))),
                             )
                         })
                         .into_any_element()
@@ -529,7 +546,7 @@ impl AppView {
                                     .flex_none()
                                     .text_size(px(12.))
                                     .text_color(color(INK_DIM))
-                                    .child(format!("dowiązanie, plik {}", member.file + 1)),
+                                    .child(tr!("link, file {0}", member.file + 1)),
                             )
                         })
                         .child(super::super::panels::number(
@@ -565,11 +582,11 @@ impl AppView {
 }
 
 pub(super) const MIN_SIZES: [(u64, &str); 5] = [
-    (1, "Wszystkie"),
-    (64 << 10, "Od 64 KiB"),
-    (1 << 20, "Od 1 MiB"),
-    (100 << 20, "Od 100 MiB"),
-    (1 << 30, "Od 1 GiB"),
+    (1, "All"),
+    (64 << 10, "From 64 KiB"),
+    (1 << 20, "From 1 MiB"),
+    (100 << 20, "From 100 MiB"),
+    (1 << 30, "From 1 GiB"),
 ];
 
 #[cfg(test)]

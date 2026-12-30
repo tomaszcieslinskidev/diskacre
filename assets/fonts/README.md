@@ -1,6 +1,6 @@
 # Bundled fonts
 
-Unmodified files, embedded in `app-gui` and licensed under the SIL Open Font License 1.1 (not under the
+Unmodified files, embedded in the program and licensed under the SIL Open Font License 1.1 (not under the
 MIT/Apache-2.0 terms of this repository).
 
 | Family | Source | License |
@@ -8,8 +8,7 @@ MIT/Apache-2.0 terms of this repository).
 | IBM Plex Sans | https://github.com/IBM/plex, tag `@ibm/plex-sans@1.3.6` | `OFL-IBMPlexSans.txt` |
 | JetBrains Mono NL | https://github.com/JetBrains/JetBrainsMono, tag `v2.304` | `OFL-JetBrainsMono.txt` |
 
-The NL (no ligatures) variant is deliberate: SQL is reviewed here before it runs, so `!=`, `<>` and `--` must
-look like the characters they are.
+The NL variant has no ligatures, so file names look exactly as they are written.
 
 SHA-256:
 

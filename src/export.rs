@@ -43,13 +43,67 @@ pub fn csv_field(out: &mut String, text: &str) {
     if text.trim_start().starts_with(['=', '+', '-', '@']) {
         out.push('\'');
     }
-    for ch in text.chars() {
-        if ch == '"' {
-            out.push('"');
+    for (index, part) in text.split('"').enumerate() {
+        if index > 0 {
+            out.push_str("\"\"");
         }
-        out.push(ch);
+        out.push_str(part);
     }
     out.push('"');
+}
+
+/// Writes a number without the cost of the formatting machinery.
+fn number(out: &mut String, mut n: u64) {
+    let mut digits = [0; 20];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend(digits[start..].iter().map(|&digit| char::from(digit)));
+}
+
+/// Local times as [`stamp`] writes them. Asking Windows about the time zone is
+/// slow, and the answer can only change at a quarter of an hour, so the text
+/// of each quarter is kept.
+struct Stamps(Vec<(u32, [u8; 16])>);
+
+impl Stamps {
+    const SLOTS: usize = 4096;
+
+    fn new() -> Self {
+        Self(vec![(u32::MAX, [0; 16]); Self::SLOTS])
+    }
+
+    fn push(&mut self, out: &mut String, unix: u32) {
+        let quarter = unix / 900;
+        let slot = &mut self.0[quarter as usize % Self::SLOTS];
+        if slot.0 != quarter {
+            let text = stamp(quarter * 900);
+            match <[u8; 16]>::try_from(text.as_bytes()) {
+                Ok(text) if matches!(&text[14..], b"00" | b"15" | b"30" | b"45") => {
+                    *slot = (quarter, text);
+                }
+                // No date, or a time zone that does not fit the quarters.
+                _ => return out.push_str(&stamp(unix)),
+            }
+        }
+        let text = &slot.1;
+        let minute = (text[14] - b'0') * 10 + text[15] - b'0' + (unix % 900 / 60) as u8;
+        out.extend(text[..14].iter().map(|&byte| char::from(byte)));
+        out.push(char::from(b'0' + minute / 10));
+        out.push(char::from(b'0' + minute % 10));
+    }
+}
+
+/// Buffers reused for all entries of a listing.
+struct Scratch {
+    path: String,
+    stamps: Stamps,
 }
 
 fn json_text(out: &mut String, text: &str) {
@@ -112,14 +166,25 @@ impl Drop for Output {
     }
 }
 
-fn entry(out: &mut String, format: Format, tree: &Tree, id: NodeId, folder: &str, first: bool) {
-    let name = String::from_utf16_lossy(tree.name(id));
-    let separator = if folder.is_empty() || folder.ends_with('\\') {
-        ""
-    } else {
-        "\\"
-    };
-    let path = format!("{folder}{separator}{name}");
+fn entry(
+    out: &mut String,
+    scratch: &mut Scratch,
+    format: Format,
+    tree: &Tree,
+    id: NodeId,
+    folder: &str,
+    first: bool,
+) {
+    let Scratch { path, stamps } = scratch;
+    path.clear();
+    path.push_str(folder);
+    if !folder.is_empty() && !folder.ends_with('\\') {
+        path.push('\\');
+    }
+    path.extend(
+        char::decode_utf16(tree.name(id).iter().copied())
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)),
+    );
     let stats = tree.dir_stats(id);
     let bytes = match stats {
         Some(_) => tree.total(id).known_bytes,
@@ -135,18 +200,26 @@ fn entry(out: &mut String, format: Format, tree: &Tree, id: NodeId, folder: &str
     let (files, folders) = stats.map_or((1, 0), |s| (s.files, s.folders));
     let partial = tree.total(id).incomplete;
     if format == Format::Csv {
-        let optional = |n: Option<u64>| n.map_or(String::new(), |n| n.to_string());
-        csv_field(out, &path);
-        let _ = write!(
-            out,
-            ";{};{};{};{files};{folders};{};0x{:X};{}\r\n",
-            if stats.is_some() { "folder" } else { "plik" },
-            optional(bytes),
-            optional(allocated),
-            modified.map_or(String::new(), stamp),
-            tree.attributes(id),
-            if partial { "tak" } else { "nie" },
-        );
+        csv_field(out, path);
+        out.push(';');
+        out.push_str(if stats.is_some() {
+            tr!("folder")
+        } else {
+            tr!("file")
+        });
+        out.push(';');
+        for value in [bytes, allocated, Some(files), Some(folders)] {
+            if let Some(n) = value {
+                number(out, n);
+            }
+            out.push(';');
+        }
+        if let Some(unix) = modified {
+            stamps.push(out, unix);
+        }
+        let _ = write!(out, ";0x{:X};", tree.attributes(id));
+        out.push_str(if partial { tr!("yes") } else { tr!("no") });
+        out.push_str("\r\n");
         return;
     }
     let optional = |n: Option<u64>| n.map_or("null".into(), |n| n.to_string());
@@ -155,7 +228,7 @@ fn entry(out: &mut String, format: Format, tree: &Tree, id: NodeId, folder: &str
     } else {
         ",\n{\"path\":"
     });
-    json_text(out, &path);
+    json_text(out, path);
     let _ = write!(
         out,
         ",\"directory\":{},\"bytes\":{},\"allocated\":{},\"files\":{files},\"folders\":{folders},\"modified_unix\":{},\"attributes\":{},\"partial\":{partial}}}",
@@ -178,7 +251,7 @@ pub fn listing(
     cancel: &AtomicBool,
 ) -> io::Result<()> {
     let lock = || shared.read().unwrap_or_else(|e| e.into_inner());
-    let gone = || io::Error::other("folder nie należy już do wyniku skanu");
+    let gone = || io::Error::other(tr!("the folder is no longer part of the scan"));
     let mut out = Output::create(target)?;
     let mut folder = {
         let data = lock();
@@ -189,15 +262,21 @@ pub fn listing(
     };
     let mut text = String::with_capacity(CHUNK * 160);
     if format == Format::Csv {
-        // The mark makes spreadsheets read Polish letters as UTF-8.
-        text.push_str(
-            "\u{feff}Ścieżka;Typ;Bajty;Na dysku;Pliki;Foldery;Zmodyfikowano;Atrybuty;Niepełne\r\n",
-        );
+        // The mark makes spreadsheets read the text as UTF-8.
+        text.push('\u{feff}');
+        text.push_str(tr!(
+            "Path;Type;Bytes;On disk;Files;Folders;Modified;Attributes;Incomplete"
+        ));
+        text.push_str("\r\n");
     } else {
         text.push_str("{\"root\":");
         json_text(&mut text, &folder);
         text.push_str(",\"entries\":[");
     }
+    let mut scratch = Scratch {
+        path: String::new(),
+        stamps: Stamps::new(),
+    };
     let mut current = root;
     let mut owner = root;
     let mut first = true;
@@ -224,7 +303,7 @@ pub fn listing(
                     owner = parent;
                     folder = tree.path(owner, base).display().to_string();
                 }
-                entry(&mut text, format, tree, id, &folder, first);
+                entry(&mut text, &mut scratch, format, tree, id, &folder, first);
                 first = false;
                 count += 1;
             }
@@ -246,7 +325,10 @@ fn table(out: &mut String, title: &str, first: &str, count: &str, rows: &[Row], 
     }
     let _ = write!(
         out,
-        "<section><h2>{title}</h2><table><tr><th>{first}</th><th>{count}</th><th>Rozmiar</th><th>Na dysku</th><th>Udział</th></tr>"
+        "<section><h2>{title}</h2><table><tr><th>{first}</th><th>{count}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
+        tr!("Size"),
+        tr!("On disk"),
+        tr!("Share"),
     );
     for row in rows {
         let share = if total == 0 {
@@ -263,7 +345,7 @@ fn table(out: &mut String, title: &str, first: &str, count: &str, rows: &[Row], 
             format_bytes(row.bytes),
             row.allocated.map_or("—".into(), format_bytes),
             share.min(100.),
-            format!("{share:.1}").replace('.', ","),
+            crate::lang::decimal(format!("{share:.1}")),
         );
     }
     out.push_str("</table></section>");
@@ -271,38 +353,48 @@ fn table(out: &mut String, title: &str, first: &str, count: &str, rows: &[Row], 
 
 /// A self-contained page with the summaries of one folder.
 pub fn html(report: &Report, folder: &str, when: u32) -> String {
-    let mut out = String::from(
-        "<!doctype html><html lang=\"pl\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">",
+    let mut out = format!(
+        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">",
+        crate::lang::current().code(),
     );
     let folder = escape(folder);
     let _ = write!(
         out,
-        "<title>Zajętość dysku: {folder}</title><style>\
+        "<title>{}</title><style>\
 body{{font:14px/1.45 'Segoe UI',sans-serif;margin:24px auto;max-width:1100px;padding:0 16px;color:#1c2329;background:#fff}}\
 h1{{font-size:20px;margin:0 0 4px;overflow-wrap:anywhere}}h2{{font-size:15px;margin:28px 0 6px}}p{{margin:0 0 4px;color:#4c5963}}\
 table{{border-collapse:collapse;width:100%}}th,td{{padding:3px 8px;text-align:right;border-bottom:1px solid #dfe4e8;white-space:nowrap}}\
 th{{font-weight:600;background:#f2f4f6}}td:first-child,th:first-child{{text-align:left;white-space:normal;overflow-wrap:anywhere}}\
 td:last-child{{position:relative;min-width:110px}}i{{position:absolute;left:0;top:3px;bottom:3px;background:#b9d8f2;z-index:-1}}\
 @media(prefers-color-scheme:dark){{body{{color:#edf1f5;background:#13171b}}p{{color:#b1bcc7}}th{{background:#262b31}}th,td{{border-color:#394550}}i{{background:#254967}}}}\
-</style><h1>{folder}</h1><p>{} · {} plików · {} pustych folderów</p><p>Raport z {}{}</p>",
+</style><h1>{folder}</h1><p>{} · {} · {}</p><p>{}{}</p>",
+        tr!("Disk usage: {0}", folder),
         format_bytes(report.bytes),
-        format_count(report.files),
-        format_count(report.empty),
-        stamp(when),
+        trn!(
+            report.files,
+            "{0} file|{0} files",
+            format_count(report.files)
+        ),
+        trn!(
+            report.empty,
+            "{0} empty folder|{0} empty folders",
+            format_count(report.empty)
+        ),
+        tr!("Report from {0}", stamp(when)),
         if report.partial {
-            " · skan niepełny, sumy obejmują tylko odczytane dane"
+            tr!(" · the scan is incomplete, totals cover only the data that was read")
         } else {
             ""
         },
     );
     for (page, title, first, count) in [
-        (8, "Kategorie", "Kategoria", "Pliki"),
-        (1, "Największe foldery", "Folder", "Pliki"),
-        (0, "Największe pliki", "Plik", "Pliki"),
-        (2, "Rozszerzenia", "Rozszerzenie", "Pliki"),
-        (9, "Wiek plików", "Ostatnia zmiana", "Pliki"),
-        (3, "Przedziały rozmiaru", "Rozmiar", "Pliki"),
-        (10, "Do sprawdzenia", "Grupa", "Pliki"),
+        (8, tr!("Categories"), tr!("Category"), tr!("Files")),
+        (1, tr!("Largest folders"), tr!("Folder"), tr!("Files")),
+        (0, tr!("Largest files"), tr!("File"), tr!("Files")),
+        (2, tr!("Extensions"), tr!("Extension"), tr!("Files")),
+        (9, tr!("Age of files"), tr!("Last change"), tr!("Files")),
+        (3, tr!("Size ranges"), tr!("Size"), tr!("Files")),
+        (10, tr!("To review"), tr!("Group"), tr!("Files")),
     ] {
         table(
             &mut out,
@@ -406,6 +498,28 @@ mod tests {
         assert!(!part.exists());
         std::fs::remove_file(csv).unwrap();
         std::fs::remove_file(json).unwrap();
+    }
+
+    #[test]
+    fn kept_stamps_and_numbers_match_the_formatted_ones() {
+        let mut stamps = Stamps::new();
+        // Steps that hit every minute of a quarter, over decades and across
+        // all changes of the clock. Then one time again after its slot moved.
+        let times = (1..u32::MAX).step_by(86_400 * 3 + 3_607);
+        let near = (1_700_000_000..1_700_010_000).step_by(59);
+        for unix in times.chain(near).chain([1, 899, 900, u32::MAX, 1]) {
+            let mut text = String::new();
+            stamps.push(&mut text, unix);
+            assert_eq!(text, stamp(unix), "{unix}");
+        }
+        for n in [0, 9, 10, 1_234_567, u64::MAX] {
+            let mut text = String::new();
+            number(&mut text, n);
+            assert_eq!(text, n.to_string());
+        }
+        let mut field = String::new();
+        csv_field(&mut field, "\"a\"\"b\"");
+        assert_eq!(field, "\"\"\"a\"\"\"\"b\"\"\"");
     }
 
     #[test]

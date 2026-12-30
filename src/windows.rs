@@ -191,17 +191,19 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
         })
     });
     if name.trim().is_empty() {
-        Some("Nazwa nie może być pusta.")
+        Some(tr!("The name cannot be empty."))
     } else if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
         || name.contains(|c: char| (c as u32) < 32)
     {
-        Some("Nazwa nie może zawierać znaków \\ / : * ? \" < > |")
+        Some(tr!(
+            "The name cannot contain the characters \\ / : * ? \" < > |"
+        ))
     } else if name.ends_with(['.', ' ']) {
-        Some("Nazwa nie może kończyć się kropką ani spacją.")
+        Some(tr!("The name cannot end with a dot or a space."))
     } else if name.encode_utf16().count() > 255 {
-        Some("Nazwa jest za długa.")
+        Some(tr!("The name is too long."))
     } else if device {
-        Some("Ta nazwa jest zarezerwowana przez Windows.")
+        Some(tr!("Windows reserves this name."))
     } else {
         None
     }
@@ -214,9 +216,12 @@ pub fn rename(path: &Path, name: &str) -> io::Result<()> {
     if let Some(problem) = name_problem(name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
     }
-    let folder = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "to jest korzeń dysku"))?;
+    let folder = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("this is the root of a drive"),
+        )
+    })?;
     let from = wide_path(&crate::dedup::verbatim(path))?;
     let to = wide_path(&crate::dedup::verbatim(&folder.join(name)))?;
     // SAFETY: both strings are NUL-terminated and outlive the call. Without
@@ -274,8 +279,8 @@ fn recycle_list(paths: &[std::path::PathBuf]) -> io::Result<Vec<u16>> {
     let mut list = Vec::new();
     for path in paths {
         if path.parent().is_none() || path.file_name().is_none() {
-            return Err(refuse(format!(
-                "nie można usunąć korzenia dysku {}",
+            return Err(refuse(tr!(
+                "the root of a drive cannot be deleted: {0}",
                 path.display()
             )));
         }
@@ -288,22 +293,22 @@ fn recycle_list(paths: &[std::path::PathBuf]) -> io::Result<Vec<u16>> {
                 .split(['\\', '/'])
                 .any(|part| part.ends_with(['.', ' ']))
         {
-            return Err(refuse(format!(
-                "powłoka Windows nie obsłuży bezpiecznie tej nazwy: {}",
+            return Err(refuse(tr!(
+                "the Windows shell cannot handle this name safely: {0}",
                 path.display()
             )));
         }
         let units = wide_path(path)?;
         if units.len() > 260 {
-            return Err(refuse(format!(
-                "ścieżka jest za długa dla Kosza: {}",
+            return Err(refuse(tr!(
+                "the path is too long for the Recycle Bin: {0}",
                 path.display()
             )));
         }
         list.extend(units);
     }
     if list.is_empty() {
-        return Err(refuse("brak plików do przeniesienia".into()));
+        return Err(refuse(tr!("no files to move").into()));
     }
     list.push(0);
     Ok(list)
@@ -341,10 +346,13 @@ pub fn recycle(paths: &[std::path::PathBuf]) -> io::Result<()> {
         unsafe { CoUninitialize() };
     }
     if code != 0 {
-        return Err(io::Error::other(format!("kod powłoki {code:#X}")));
+        return Err(io::Error::other(tr!(
+            "shell code {0}",
+            format_args!("{code:#X}")
+        )));
     }
     if operation.fAnyOperationsAborted != 0 {
-        return Err(io::Error::other("część operacji przerwano"));
+        return Err(io::Error::other(tr!("part of the operation was aborted")));
     }
     Ok(())
 }
@@ -365,14 +373,14 @@ pub fn describe_link(path: &Path) -> String {
         }
     });
     if !known {
-        return "brak dostępu".into();
+        return tr!("access denied").into();
     }
     let kind = match tags.ReparseTag {
         0xA000_0003 => "junction",
         0xA000_000C => "symlink",
-        0x8000_001B => "alias aplikacji",
-        0x8000_0013 => "deduplikacja",
-        tag if tag & 0xFFFF_0FFF == 0x9000_001A => "plik w chmurze",
+        0x8000_001B => tr!("app alias"),
+        0x8000_0013 => tr!("deduplication"),
+        tag if tag & 0xFFFF_0FFF == 0x9000_001A => tr!("cloud file"),
         tag => return format!("tag {tag:#010X}"),
     };
     match std::fs::read_link(path) {
@@ -381,12 +389,33 @@ pub fn describe_link(path: &Path) -> String {
     }
 }
 
+/// Codes of the display languages in the order the user prefers them.
+pub fn preferred_languages() -> Vec<String> {
+    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    let mut count = 0;
+    let mut names = [0u16; 512];
+    let mut len = names.len() as u32;
+    // SAFETY: `len` holds the size of the writable buffer in UTF-16 units.
+    let ok = unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names.as_mut_ptr(), &mut len)
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+    names
+        .split(|&unit| unit == 0)
+        .take(count as usize)
+        .map(String::from_utf16_lossy)
+        .collect()
+}
+
 fn shell_open_result(code: isize) -> io::Result<()> {
     if code > 32 {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
-            "ShellExecuteW zwróciło kod {code}"
+        Err(io::Error::other(tr!(
+            "ShellExecuteW returned code {0}",
+            code
         )))
     }
 }
@@ -913,8 +942,7 @@ mod tests {
     #[cfg(feature = "gui")]
     #[test]
     fn child_classification_uses_single_handle_attributes() {
-        let root =
-            std::env::temp_dir().join(format!("analizator-dysku-windows-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("diskacre-windows-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("file.txt"), b"data").unwrap();
@@ -937,8 +965,7 @@ mod tests {
     #[cfg(feature = "gui")]
     #[test]
     fn metadata_handle_opens_files_and_directories() {
-        let root =
-            std::env::temp_dir().join(format!("analizator-dysku-handle-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("diskacre-handle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("file.txt"), b"data").unwrap();
@@ -950,8 +977,7 @@ mod tests {
     }
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("analizator-dysku-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("diskacre-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root

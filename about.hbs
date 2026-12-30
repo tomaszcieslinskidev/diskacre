@@ -1,0 +1,13 @@
+DiskAcre uses the open source libraries listed below. Each licence text
+follows the names of the libraries that use it.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+{{#each used_by}}
+  - {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}

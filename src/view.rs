@@ -133,14 +133,14 @@ pub(crate) fn node_size_text(tree: &Tree, id: NodeId) -> String {
     if tree.is_dir(id) {
         let total = tree.total(id);
         match (total.known_bytes, total.incomplete) {
-            (None, _) => "Rozmiar przekracza zakres".to_string(),
-            (Some(0), true) => "Rozmiar nieznany".to_string(),
+            (None, _) => tr!("Size out of range").to_string(),
+            (Some(0), true) => tr!("Size unknown").to_string(),
             (Some(bytes), _) => format_bytes(u128::from(bytes)),
         }
     } else {
         match tree.file_bytes(id) {
             Some(bytes) => format_bytes(u128::from(bytes)),
-            None => "Rozmiar nieznany".to_string(),
+            None => tr!("Size unknown").to_string(),
         }
     }
 }

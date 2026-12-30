@@ -4,26 +4,26 @@ use super::kit::{fact_row, file_icon, folder_icon, meter, percent, section};
 use super::*;
 use crate::metadata::{Fact, Info};
 
-const SPACE: [(Fact, &str); 1] = [(Fact::Allocated, "Na dysku")];
+const SPACE: [(Fact, &str); 1] = [(Fact::Allocated, "On disk")];
 const FOLDER: [(Fact, &str); 4] = [
-    (Fact::Files, "Pliki"),
-    (Fact::Folders, "Foldery"),
-    (Fact::EmptyFiles, "Puste pliki"),
-    (Fact::Average, "Średni plik"),
+    (Fact::Files, "Files"),
+    (Fact::Folders, "Folders"),
+    (Fact::EmptyFiles, "Empty files"),
+    (Fact::Average, "Average file"),
 ];
 const DATES: [(Fact, &str); 3] = [
-    (Fact::Created, "Utworzono"),
-    (Fact::Modified, "Zmodyfikowano"),
-    (Fact::Accessed, "Ostatni dostęp"),
+    (Fact::Created, "Created"),
+    (Fact::Modified, "Modified"),
+    (Fact::Accessed, "Last access"),
 ];
 const TECHNICAL: [(Fact, &str); 7] = [
-    (Fact::Changed, "Zmiana metadanych"),
-    (Fact::AttributeBits, "Bity atrybutów"),
-    (Fact::HardLinks, "Dowiązania twarde"),
-    (Fact::ExtraAttributes, "Atrybuty rozszerzone"),
-    (Fact::Reparse, "Punkt ponownej analizy"),
-    (Fact::Volume, "Numer woluminu"),
-    (Fact::FileId, "Identyfikator"),
+    (Fact::Changed, "Metadata change"),
+    (Fact::AttributeBits, "Attribute bits"),
+    (Fact::HardLinks, "Hard links"),
+    (Fact::ExtraAttributes, "Extended attributes"),
+    (Fact::Reparse, "Reparse point"),
+    (Fact::Volume, "Volume number"),
+    (Fact::FileId, "Identifier"),
 ];
 
 impl AppView {
@@ -47,12 +47,12 @@ impl AppView {
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(color(INK_DIM))
-            .child("Szczegóły")
+            .child(tr!("Details"))
             .child(action_button(
                 cx,
                 "btn-hide-details",
-                "Ukryj",
-                "Ukryj panel szczegółów (Ctrl+P)",
+                tr!("Hide"),
+                tr!("Hide the details panel (Ctrl+P)"),
                 ButtonState::new(ButtonKind::GhostSmall),
                 |model| model.toggle_details(),
             ));
@@ -71,7 +71,7 @@ impl AppView {
                     div()
                         .p(px(12.))
                         .text_color(color(INK_DIM))
-                        .child("Wybierz plik lub folder."),
+                        .child(tr!("Choose a file or folder.")),
                 )
                 .into_any_element();
         };
@@ -90,8 +90,9 @@ impl AppView {
                 div()
                     .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!(
-                        "Zaznaczono {} pozycji",
+                    .child(trn!(
+                        marked as u64,
+                        "{0} item selected|{0} items selected",
                         format_count(marked as u64)
                     )),
             )
@@ -124,14 +125,22 @@ impl AppView {
             DetailsSubject::Issue(_) => None,
         };
         let kind: SharedString = match (&text.extension, id) {
-            (_, None) => "Pominięte podczas skanu".into(),
-            _ if details.is_dir => "Folder".into(),
+            (_, None) => tr!("Skipped during the scan").into(),
+            _ if details.is_dir => tr!("Folder").into(),
             (Some(extension), _) => {
                 let kind = crate::analysis::kinds::classify(extension);
-                let group = FILE_KINDS.iter().find(|k| k.0 == kind).map_or("", |k| k.1);
-                format!("Plik {extension}, {}", group.to_lowercase()).into()
+                let group = FILE_KINDS
+                    .iter()
+                    .find(|k| k.0 == kind)
+                    .map_or("", |k| crate::lang::get(k.1));
+                tr!(
+                    "{0} file, {1}#kind",
+                    extension,
+                    crate::lang::inside_sentence(group)
+                )
+                .into()
             }
-            (None, _) => "Plik bez rozszerzenia".into(),
+            (None, _) => tr!("File without an extension").into(),
         };
         let icon = if details.is_dir {
             folder_icon(26.)
@@ -194,12 +203,12 @@ impl AppView {
             (None, Some(id)) => {
                 let shown = self.model.node_size_text(id);
                 if shown.is_empty() {
-                    "Rozmiar nieznany".into()
+                    tr!("Size unknown").into()
                 } else {
                     shown.into()
                 }
             }
-            (None, None) => "Rozmiar nieznany".into(),
+            (None, None) => tr!("Size unknown").into(),
         };
         let ratio = details.share.map(Share::fraction);
         let whole = id.is_some() && id == self.model.folder();
@@ -224,8 +233,8 @@ impl AppView {
                             .text_size(px(12.5))
                             .text_color(color(INK_MUTED))
                             .child(match ratio {
-                                _ if whole => "bieżący folder".into(),
-                                Some(ratio) => format!("{} folderu", percent(ratio)),
+                                _ if whole => tr!("current folder").into(),
+                                Some(ratio) => tr!("{0} of the folder", percent(ratio)),
                                 None => String::new(),
                             }),
                     ),
@@ -276,22 +285,29 @@ impl AppView {
                 &quick
             }
         };
+        // A dash means that there is no value. While the disk is still being
+        // asked the place stays empty, so nothing blinks on every selection.
+        let waiting = loaded.is_none();
         let row = |fact: Fact, label: &'static str| {
-            fact_row(label, info.fact(fact).map(SharedString::new))
+            let value = info.fact(fact).map(SharedString::new);
+            fact_row(
+                crate::lang::get(label),
+                value.or(waiting.then(SharedString::default)),
+            )
         };
-        let mut body = body.child(section("Miejsce")).children(
+        let mut body = body.child(section(tr!("Space"))).children(
             SPACE
                 .into_iter()
                 .chain(details.is_dir.then_some(FOLDER).into_iter().flatten())
                 .map(|(fact, label)| row(fact, label)),
         );
-        body = body.child(section("Daty"));
+        body = body.child(section(tr!("Dates")));
         if details.is_dir {
-            body = body.child(row(Fact::Newest, "Najnowszy plik"));
+            body = body.child(row(Fact::Newest, tr!("Newest file")));
         }
         body = body
             .children(DATES.into_iter().map(|(fact, label)| row(fact, label)))
-            .child(section("Atrybuty"))
+            .child(section(tr!("Attributes")))
             .child(
                 div()
                     .flex_none()
@@ -299,7 +315,8 @@ impl AppView {
                     .text_size(px(12.5))
                     .whitespace_normal()
                     .child(SharedString::new(
-                        info.fact(Fact::Attributes).unwrap_or("—"),
+                        info.fact(Fact::Attributes)
+                            .unwrap_or(if waiting { " " } else { "—" }),
                     )),
             )
             .when(info.unavailable, |el| {
@@ -310,15 +327,17 @@ impl AppView {
                         .text_size(px(12.5))
                         .text_color(color(WARNING))
                         .whitespace_normal()
-                        .child("Nie udało się otworzyć tej pozycji. Widać dane ze skanu."),
+                        .child(tr!(
+                            "Could not open this item. The data comes from the scan."
+                        )),
                 )
             });
         let open = self.technical_open;
         body = body.child(
             section(if open {
-                "▾  Dane techniczne"
+                tr!("▾  Technical data")
             } else {
-                "▸  Dane techniczne"
+                tr!("▸  Technical data")
             })
             .id("details-technical")
             .role(Role::Button)
@@ -365,16 +384,16 @@ impl AppView {
         let first = line()
             .child(button(
                 "btn-details-open",
-                "Otwórz",
-                "Otwórz plik lub folder (Enter)",
+                tr!("Open"),
+                tr!("Open the file or folder (Enter)"),
                 ButtonKind::Primary,
                 one,
                 Command::Open,
             ))
             .child(button(
                 "btn-show-explorer",
-                "Eksplorator",
-                "Pokaż w Eksploratorze (Ctrl+E)",
+                tr!("Explorer"),
+                tr!("Show in File Explorer (Ctrl+E)"),
                 ButtonKind::Secondary,
                 can_explore,
                 Command::Show,
@@ -382,16 +401,16 @@ impl AppView {
         let second = line()
             .child(button(
                 "btn-details-copy",
-                "Kopiuj ścieżkę",
-                "Kopiuj pełną ścieżkę (Ctrl+C)",
+                tr!("Copy path"),
+                tr!("Copy the full path (Ctrl+C)"),
                 ButtonKind::Secondary,
                 true,
                 Command::CopyPath,
             ))
             .child(button(
                 "btn-details-recycle",
-                "Do Kosza…",
-                "Przenieś do Kosza po potwierdzeniu (Delete)",
+                tr!("Recycle…"),
+                tr!("Move to the Recycle Bin after confirmation (Delete)"),
                 ButtonKind::Secondary,
                 some && idle,
                 Command::Recycle,

@@ -33,17 +33,17 @@ impl AppView {
             .items_center()
             .gap(px(8.))
             .child(
-                chip("start-folder", "Wybierz folder…", false)
+                chip("start-folder", tr!("Choose folder…"), false)
                     .on_click(cx.listener(|v, _, _, cx| v.pick_folder(cx))),
             )
             .child(
-                chip("start-all", "Wszystkie dyski", false).on_click(cx.listener(|v, _, _, cx| {
+                chip("start-all", tr!("All drives"), false).on_click(cx.listener(|v, _, _, cx| {
                     v.model.start_all_drives();
                     cx.notify();
                 })),
             )
             .child(
-                chip("start-open", "Otwórz zapisany skan…", false)
+                chip("start-open", tr!("Open saved scan…"), false)
                     .on_click(cx.listener(|v, _, _, cx| v.run(Command::OpenScan, cx))),
             )
             .child(
@@ -51,7 +51,7 @@ impl AppView {
                     .pl(px(6.))
                     .text_size(px(12.5))
                     .text_color(color(INK_DIM))
-                    .child("Możesz też przeciągnąć folder do okna."),
+                    .child(tr!("You can also drag a folder into the window.")),
             );
         let mut drives = div().flex().flex_wrap().gap(px(GAP)).pt(px(6.));
         for (index, drive) in self.drives.iter().enumerate() {
@@ -66,20 +66,20 @@ impl AppView {
                     .pb(px(12.))
                     .text_size(px(22.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Co sprawdzić?"),
+                    .child(tr!("What should we check?")),
             )
             .child(actions)
-            .child(section("Dyski").pt(px(22.)))
+            .child(section(tr!("Drives")).pt(px(22.)))
             .child(drives);
         if !self.settings.favorites.is_empty() {
-            page = page.child(section("Ulubione").pt(px(22.)));
+            page = page.child(section(tr!("Favorites")).pt(px(22.)));
             for (index, path) in self.settings.favorites.iter().enumerate() {
                 page = page.child(self.favorite(index, path, cx));
             }
         }
         if !self.settings.history.is_empty() {
             page = page
-                .child(section("Ostatnie skany").pt(px(22.)))
+                .child(section(tr!("Recent scans")).pt(px(22.)))
                 .child(self.history_rows(8, cx));
         }
         div()
@@ -119,14 +119,14 @@ impl AppView {
         let (free, ratio, tint) = match drive.usage {
             Some((total, free)) => {
                 let ratio = (total - free) as f32 / total as f32;
-                let text = format!(
-                    "wolne {} z {}",
+                let text = tr!(
+                    "{0} free of {1}",
                     format_bytes(free.into()),
                     format_bytes(total.into())
                 );
                 (text, ratio, if ratio >= 0.9 { WARNING } else { LINK })
             }
-            None => ("brak danych o pojemności".to_owned(), 0., LINK),
+            None => (tr!("capacity unknown").to_owned(), 0., LINK),
         };
         let mut row = div()
             .flex()
@@ -152,8 +152,11 @@ impl AppView {
             row = row.child(action_button(
                 cx,
                 ("quick-mft", index),
-                "Skan MFT",
-                format!("Odczytaj tablicę plików dysku {mft_root}. Najszybsze na dyskach NVMe"),
+                tr!("MFT scan"),
+                tr!(
+                    "Read the file table of drive {0}. Fastest on NVMe drives",
+                    mft_root
+                ),
                 ButtonState::new(ButtonKind::Secondary),
                 move |model| {
                     model.set_source_input(&mft_root);
@@ -164,8 +167,8 @@ impl AppView {
         row = row.child(action_button(
             cx,
             ("quick-scan", index),
-            "Skanuj",
-            format!("Skanuj {scan_root}"),
+            tr!("Scan"),
+            tr!("Scan {0}", scan_root),
             ButtonState::new(ButtonKind::Primary),
             move |model| {
                 model.set_source_input(&scan_root);
@@ -184,14 +187,14 @@ impl AppView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Skanuj".into()),
+            prompt: Some(tr!("Scan").into()),
         });
         cx.spawn(async move |entity, cx| {
             let result = chosen.await;
             let _ = entity.update(cx, |v, cx| match result {
                 Ok(Ok(Some(paths))) => v.scan_dropped(&paths, cx),
                 Ok(Err(error)) => {
-                    v.model.set_message(format!("Wybór folderu: {error}"));
+                    v.model.set_message(tr!("Choosing a folder: {0}", error));
                     cx.notify();
                 }
                 _ => {}
@@ -203,8 +206,9 @@ impl AppView {
     fn refuse_while_scanning(&mut self, cx: &mut Context<Self>) -> bool {
         let scanning = self.model.is_scanning();
         if scanning {
-            self.model
-                .set_message("Trwa skan. Poczekaj na jego koniec albo go anuluj.");
+            self.model.set_message(tr!(
+                "A scan is running. Wait for it to finish or cancel it."
+            ));
             cx.notify();
         }
         scanning
@@ -253,8 +257,8 @@ impl AppView {
                 .is_some_and(|start| start.eq_ignore_ascii_case(&d.name))
         })?;
         let (total, free) = drive.usage?;
-        Some(format!(
-            "Dysk {} wolne {} z {}",
+        Some(tr!(
+            "Drive {0} {1} free of {2}",
             drive.name.trim_end_matches('\\'),
             format_bytes(free.into()),
             format_bytes(total.into())

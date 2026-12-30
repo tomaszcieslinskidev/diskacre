@@ -37,7 +37,17 @@ const VIEW_BUDGET: Duration = Duration::from_millis(4);
 const LAYOUT_CACHE_LIMIT: usize = 6;
 /// Largest number of rows marked at once.
 const MARK_LIMIT: usize = 100_000;
+/// Marks a scan of all drives in the saved history. It is never shown.
 pub const ALL_DRIVES: &str = "Wszystkie dyski";
+
+/// Path from the history as the user reads it.
+pub fn place_name(path: &str) -> &str {
+    if path == ALL_DRIVES {
+        tr!("All drives")
+    } else {
+        path
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewMode {
@@ -280,7 +290,7 @@ impl DetailsCache {
     }
 }
 
-/// "123 B", "1,5 KiB", "2,0 GiB" — one decimal digit, comma decimal separator.
+/// "123 B", "1.5 KiB", "2.0 GiB" with the decimal mark of the language.
 pub fn format_bytes(bytes: u128) -> String {
     for (unit, scale) in [
         ("TiB", 1_u128 << 40),
@@ -289,16 +299,17 @@ pub fn format_bytes(bytes: u128) -> String {
         ("KiB", 1_u128 << 10),
     ] {
         if bytes >= scale {
-            return format!("{:.1} {unit}", bytes as f64 / scale as f64).replace('.', ",");
+            return crate::lang::decimal(format!("{:.1} {unit}", bytes as f64 / scale as f64));
         }
     }
     format!("{bytes} B")
 }
 
-/// Number with thousands separators: 18204 -> "18 204".
+/// Number with the thousands separator of the language: 18204 -> "18,204".
 pub fn format_count(value: u64) -> String {
+    let separator = crate::lang::thousands();
     let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 * separator.len_utf8());
     let first = digits.len() % 3;
     if first > 0 {
         out.push_str(&digits[..first]);
@@ -306,7 +317,7 @@ pub fn format_count(value: u64) -> String {
     let mut rest = &digits[first..];
     while !rest.is_empty() {
         if !out.is_empty() {
-            out.push(' ');
+            out.push(separator);
         }
         out.push_str(&rest[..3]);
         rest = &rest[3..];
@@ -350,7 +361,7 @@ pub fn file_extension_label(name: &str) -> Option<String> {
     }
 }
 
-/// Scan duration in a compact Polish form: "0 ms", "1,23 s", "2 min 05 s", "1 h 00 min".
+/// Scan duration in a compact form: "0 ms", "1.23 s", "2 min 05 s", "1 h 00 min".
 pub fn format_elapsed_ms(ms: f64) -> String {
     if !ms.is_finite() || ms < 0.0 {
         return "0 ms".to_string();
@@ -360,7 +371,7 @@ pub fn format_elapsed_ms(ms: f64) -> String {
         return format!("{rounded} ms");
     }
     if ms < 59_995.0 {
-        return format!("{:.2} s", ms / 1000.0).replace('.', ",");
+        return crate::lang::decimal(format!("{:.2} s", ms / 1000.0));
     }
     let total = (ms / 1000.0).round() as u64;
     if total < 3600 {
@@ -541,11 +552,11 @@ impl AppModel {
 
     pub(crate) fn start_mft(&mut self) -> bool {
         if crate::scan::volume_root(Path::new(self.source_input.trim())).is_none() {
-            self.message = Some("Wybierz cały dysk NTFS, aby przeskanować MFT.".into());
+            self.message = Some(tr!("Choose a whole NTFS drive to scan its MFT.").into());
             return false;
         }
         if !crate::mft::is_elevated() {
-            self.message=Some("Skan MFT wymaga uruchomienia aplikacji jako administrator. Zwykły skan działa bez tych uprawnień.".into());
+            self.message=Some(tr!("An MFT scan needs the app to run as administrator. The regular scan works without it.").into());
             return false;
         }
         self.start_path(true)
@@ -554,7 +565,7 @@ impl AppModel {
     fn start_path(&mut self, mft: bool) -> bool {
         let trimmed = self.source_input.trim();
         if trimmed.is_empty() {
-            self.message = Some("Podaj ścieżkę folderu lub dysku do przeskanowania.".into());
+            self.message = Some(tr!("Enter the path of a folder or drive to scan.").into());
             return false;
         }
         if self.is_scanning() {
@@ -625,7 +636,7 @@ impl AppModel {
 
     pub fn start_roots(&mut self, roots: Vec<PathBuf>) -> bool {
         if roots.is_empty() {
-            self.message = Some("Brak lokalnych dysków do przeskanowania.".into());
+            self.message = Some(tr!("There are no local drives to scan.").into());
             return false;
         }
         if self.is_scanning() {
@@ -1185,7 +1196,7 @@ impl AppModel {
         launch: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> bool {
         let Some(target) = self.explorer_target() else {
-            self.message = Some("Brak ścieżki do pokazania w Eksploratorze.".into());
+            self.message = Some(tr!("There is no path to show in File Explorer.").into());
             return false;
         };
         match launch(&target) {
@@ -1194,7 +1205,7 @@ impl AppModel {
                 true
             }
             Err(error) => {
-                self.message = Some(format!("Nie udało się otworzyć Eksploratora: {error}"));
+                self.message = Some(tr!("Could not open File Explorer: {0}", error));
                 false
             }
         }
@@ -1222,7 +1233,7 @@ impl AppModel {
             Some(data.tree.path(id, root))
         })();
         let Some(path) = target else {
-            self.message = Some("Wybierz plik do otwarcia.".into());
+            self.message = Some(tr!("Choose a file to open.").into());
             return false;
         };
         match launch(&path) {
@@ -1231,7 +1242,7 @@ impl AppModel {
                 true
             }
             Err(error) => {
-                self.message = Some(format!("Nie udało się otworzyć pliku: {error}"));
+                self.message = Some(tr!("Could not open the file: {0}", error));
                 false
             }
         }
@@ -1249,7 +1260,7 @@ impl AppModel {
             }
             self.ram_label = "RAM".into();
             if let Err(e) = log.finish() {
-                self.message = Some(format!("Zapis dziennika RAM: {e}"));
+                self.message = Some(tr!("Writing the memory log: {0}", e));
             }
             return;
         }
@@ -1257,10 +1268,8 @@ impl AppModel {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "AnalizatorDysku-RAM-{}-{stamp}.csv",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("DiskAcre-RAM-{}-{stamp}.csv", std::process::id()));
         match crate::ram::Logger::start(&path) {
             Ok(log) => {
                 if let Some(data) = &self.data {
@@ -1270,7 +1279,7 @@ impl AppModel {
                 self.ram_label = "● RAM".into();
                 self.ram = Some(log);
             }
-            Err(e) => self.message = Some(format!("Tworzenie dziennika RAM: {e}")),
+            Err(e) => self.message = Some(tr!("Creating the memory log: {0}", e)),
         }
     }
 
@@ -1282,7 +1291,7 @@ impl AppModel {
                 .arg(path)
                 .spawn()
         {
-            self.message = Some(format!("Dziennik RAM — {} ({e})", path.display()));
+            self.message = Some(tr!("Memory log — {0} ({1})", path.display(), e));
         }
     }
 
@@ -1387,7 +1396,7 @@ impl AppModel {
                     is_dir,
                     bytes,
                     size_text: bytes.map_or_else(
-                        || "Rozmiar nieznany".into(),
+                        || tr!("Size unknown").into(),
                         |n| format_bytes(u128::from(n)),
                     ),
                     is_unresolved: entry.is_none(),
@@ -1542,8 +1551,8 @@ impl AppModel {
                 && self.is_all_drives()
                 && matches!(details.subject, DetailsSubject::Node(id) if id == data.tree.root())
             {
-                details.name = "Wszystkie dyski".to_string();
-                details.path = PathBuf::from("Wszystkie dyski");
+                details.name = tr!("All drives").to_string();
+                details.path = PathBuf::from(tr!("All drives"));
             }
             let can_explore = self.can_explore_for(&data);
             DetailsCache {
@@ -1585,21 +1594,21 @@ impl AppModel {
 
     pub fn filter_summary(&self) -> String {
         if !self.has_data() {
-            return "Brak danych".to_string();
+            return tr!("No data").to_string();
         }
         let cache = self.view_cache();
         let view = &cache.view;
         let sum_text = |value: Option<u64>| match value {
             Some(bytes) => format_bytes(u128::from(bytes)),
-            None => "Rozmiar przekracza zakres".to_string(),
+            None => tr!("Size out of range").to_string(),
         };
         if self.filter.is_empty() {
-            format!("Rozmiar plików: {}", sum_text(view.base_known_bytes))
+            tr!("Size of files: {0}", sum_text(view.base_known_bytes))
         } else if view.matched.is_empty() && view.unresolved.is_empty() {
-            "Brak dopasowań w odczytanych danych.".to_string()
+            tr!("Nothing in the scanned data matches.").to_string()
         } else {
-            format!(
-                "Dopasowania {} z {} odczytanych w tym folderze",
+            tr!(
+                "{0} matches out of {1} read in this folder",
                 sum_text(view.matched_known_bytes),
                 sum_text(view.base_known_bytes)
             )
@@ -1914,7 +1923,7 @@ impl AppModel {
             return None;
         }
         if self.is_all_drives() && id == data.tree.root() {
-            return Some("Wszystkie dyski".to_string());
+            return Some(tr!("All drives").to_string());
         }
         Some(String::from_utf16_lossy(data.tree.name(id)))
     }
@@ -2495,6 +2504,16 @@ impl AppModel {
         self.message = Some(text.into());
     }
 
+    /// Drops every text built in the previous language.
+    #[cfg(feature = "gui")]
+    pub(crate) fn forget_texts(&mut self) {
+        self.view_cache.get_mut().take();
+        self.details_cache.get_mut().take();
+        self.outdate_map();
+        self.message = None;
+        self.filter_error = Filter::from_draft(&self.filter_draft).err();
+    }
+
     #[cfg(feature = "gui")]
     pub(crate) fn finished_record(&self) -> Option<crate::settings::ScanRecord> {
         let data = read_data(self.data.as_ref()?);
@@ -2524,15 +2543,18 @@ impl AppModel {
         let size = |n: usize| format_bytes(n as u128);
         let mut lines = vec![
             (
-                "Pamięć procesu",
+                tr!("Process memory"),
                 format_bytes(memory.working_set_bytes.into()),
             ),
             (
-                "Szczyt pamięci",
+                tr!("Peak memory"),
                 format_bytes(memory.peak_working_set_bytes.into()),
             ),
-            ("Pamięć prywatna", format_bytes(memory.private_bytes.into())),
-            ("Wątki skanera", self.workers.to_string()),
+            (
+                tr!("Private memory"),
+                format_bytes(memory.private_bytes.into()),
+            ),
+            (tr!("Scanner threads"), self.workers.to_string()),
         ];
         let Some(arc) = &self.data else {
             return lines;
@@ -2541,68 +2563,55 @@ impl AppModel {
         let (nodes, nodes_cap, names, names_cap) = data.tree.buffer_bytes();
         let entries = data.files + data.directories;
         lines.extend([
-            ("Silnik", if data.mft { "MFT" } else { "Win32" }.to_owned()),
+            (tr!("Engine"), if data.mft { "MFT" } else { "Win32" }.to_owned()),
             (
-                "Czas skanu",
+                tr!("Scan time"),
                 data.elapsed_ms.map_or("—".into(), format_elapsed_ms),
             ),
             (
-                "Szybkość",
+                tr!("Speed"),
                 data.elapsed_ms
                     .filter(|&ms| ms > 0.)
                     .map_or("—".into(), |ms| {
-                        format!(
-                            "{} wpisów/s",
-                            format_count((entries as f64 * 1000. / ms) as u64)
-                        )
+                        tr!("{0} entries/s", format_count((entries as f64 * 1000. / ms) as u64))
                     }),
             ),
-            ("Dodawanie do drzewa", format_elapsed_ms(data.apply_ms)),
+            (tr!("Adding to the tree"), format_elapsed_ms(data.apply_ms)),
             (
-                "Sumowanie",
-                format!(
-                    "{} w {} przebiegach",
-                    format_elapsed_ms(data.finalize_ms),
-                    data.finalize_count
-                ),
+                tr!("Summing up"),
+                tr!("{0} in {1} passes", format_elapsed_ms(data.finalize_ms), data.finalize_count),
             ),
-            ("Partie danych", format_count(data.batches)),
+            (tr!("Data batches"), format_count(data.batches)),
             (
-                "Skaner czekał na okno",
+                tr!("Scanner waited for the window"),
                 format_elapsed_ms(data.blocked_ms),
             ),
             (
-                "Etapy MFT",
+                tr!("MFT stages"),
                 data.mft_stages.map_or("—".into(), |s| {
-                    format!(
-                        "przygotowanie woluminu {} · pierwsze dane {} · czekanie na dysk {} · budowa drzewa {}",
-                        format_elapsed_ms(s.open),
-                        format_elapsed_ms(s.first),
-                        format_elapsed_ms(s.wait),
-                        format_elapsed_ms(s.build)
-                    )
+                    tr!("preparing the volume {0} · first data {1} · waiting for the drive {2} · building the tree {3}", format_elapsed_ms(s.open), format_elapsed_ms(s.first), format_elapsed_ms(s.wait), format_elapsed_ms(s.build))
                 }),
             ),
             (
-                "Rekordy drzewa",
-                format!("{} z {}", size(nodes), size(nodes_cap)),
+                tr!("Tree records"),
+                tr!("{0} of {1}", size(nodes), size(nodes_cap)),
             ),
-            ("Nazwy", format!("{} z {}", size(names), size(names_cap))),
+            (tr!("Names"), tr!("{0} of {1}", size(names), size(names_cap))),
             (
-                "Rekordy nieużywane po zmianach",
+                tr!("Records unused after changes"),
                 format_count((data.tree.len() as u64).saturating_sub(entries)),
             ),
-            ("Sumy folderów", size(data.tree.pending_bytes())),
+            (tr!("Folder totals"), size(data.tree.pending_bytes())),
             (
-                "Kafle mapy",
+                tr!("Map tiles"),
                 self.layout
                     .current()
                     .map_or("—".into(), |s| s.tiles().len().to_string()),
             ),
             (
-                "Ostatni układ mapy",
+                tr!("Last map layout"),
                 self.layout_ms
-                    .map_or("—".into(), |ms| format!("{ms:.2} ms").replace('.', ",")),
+                    .map_or("—".into(), |ms| crate::lang::decimal(format!("{ms:.2} ms"))),
             ),
         ]);
         lines
@@ -2925,7 +2934,7 @@ impl AppModel {
             .map(|id| {
                 let label = if id == root_id {
                     if all_drives {
-                        "Wszystkie dyski".to_string()
+                        tr!("All drives").to_string()
                     } else {
                         root.display().to_string()
                     }
@@ -2945,7 +2954,7 @@ impl AppModel {
             return String::new();
         };
         if self.is_all_drives() && folder == data.tree.root() {
-            return "Wszystkie dyski".to_string();
+            return tr!("All drives").to_string();
         }
         data.tree.path(folder, root).display().to_string()
     }
@@ -2981,7 +2990,7 @@ impl AppModel {
         for (index, issue) in data.issues.iter().enumerate().skip(start) {
             let path = data.tree.path(issue.node, root).display().to_string();
             let reason = match issue.os_code {
-                Some(code) => format!("{} (kod {code})", issue.kind.label()),
+                Some(code) => tr!("{0} (code {1})", issue.kind.label(), code),
                 None if data.mft => data
                     .reason
                     .clone()
@@ -3195,7 +3204,7 @@ impl AppModel {
 /// Status bar view for the current scan data (or the idle prompt when absent).
 fn status_from(data: Option<&ScanData>) -> StatusView {
     let mut view = StatusView {
-        phase_label: "Wybierz dysk albo folder do sprawdzenia.".into(),
+        phase_label: tr!("Choose a drive or folder to check.").into(),
         show_result_detail: false,
         detail: String::new(),
         files: 0,
@@ -3211,9 +3220,9 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
     };
     let saved = data.saved.map(|when| {
         #[cfg(feature = "gui")]
-        return format!("Zapisany skan z {}.", crate::metadata::stamp(when));
+        return tr!("Saved scan from {0}.", crate::metadata::stamp(when));
         #[cfg(not(feature = "gui"))]
-        return format!("Zapisany skan {when}.");
+        return tr!("Saved scan {0}.", when);
     });
     view.files = data.files;
     view.directories = data.directories;
@@ -3222,17 +3231,17 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
     view.show_result_detail = data.fallback.is_some() || (data.mft && data.reason.is_some());
     match data.phase {
         ScanPhase::Scanning => {
-            view.phase_label = "Skanowanie…".into();
+            view.phase_label = tr!("Scanning…").into();
             let entries = data.files + data.directories;
             view.detail = if data.mft_opening && !data.mft {
                 // Before the first raw read Windows empties its cache of the
                 // volume. After a regular scan of a large disk this takes a while.
-                "Windows przygotowuje wolumin do odczytu MFT.".into()
+                tr!("Windows is preparing the volume for reading the MFT.").into()
             } else if entries == 0 {
-                "Szukamy plików w wybranym folderze.".into()
+                tr!("Looking for files in the chosen folder.").into()
             } else {
-                format!(
-                    "Odczytano {} wpisów. Wynik może się zmienić.",
+                tr!(
+                    "{0} entries read. The result may still change.",
                     format_count(entries)
                 )
             };
@@ -3241,15 +3250,15 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
             view.has_result = false;
         }
         ScanPhase::Cancelling => {
-            view.phase_label = "Anulowanie…".into();
-            view.detail = "Przerywanie skanu…".into();
+            view.phase_label = tr!("Canceling…").into();
+            view.detail = tr!("Stopping the scan…").into();
             view.can_cancel = false;
             view.can_start = false;
             view.has_result = false;
         }
         ScanPhase::Complete => {
             view.phase_label = TerminalStatus::Complete.label().into();
-            view.detail = "Skan zakończony.".into();
+            view.detail = tr!("Scan finished.").into();
             view.can_cancel = false;
             view.can_start = true;
             view.has_result = true;
@@ -3257,23 +3266,26 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
         ScanPhase::Partial => {
             view.phase_label = TerminalStatus::Partial.label().into();
             let count = data.issues.len();
-            let noun = if count == 1 { "obszar" } else { "obszarów" };
-            view.detail = format!("Odczytano część danych. Pominięto {count} {noun}.");
+            view.detail = trn!(
+                count as u64,
+                "Part of the data was read. {0} area skipped.|Part of the data was read. {0} areas skipped.",
+                count
+            );
             view.can_cancel = false;
             view.can_start = true;
             view.has_result = true;
         }
         ScanPhase::Canceled => {
             view.phase_label = TerminalStatus::Canceled.label().into();
-            view.detail = "Poniżej dane zebrane przed zatrzymaniem.".into();
+            view.detail = tr!("The data below was collected before the scan stopped.").into();
             view.can_cancel = false;
             view.can_start = true;
             view.has_result = true;
         }
         ScanPhase::RootFailed => {
             view.phase_label = TerminalStatus::RootFailed.label().into();
-            let reason = data.reason.as_deref().unwrap_or("Nieznany błąd.");
-            view.detail = format!("Nie udało się rozpocząć skanu. {reason}");
+            let reason = data.reason.as_deref().unwrap_or(tr!("Unknown error."));
+            view.detail = tr!("Could not start the scan. {0}", reason);
             view.can_cancel = false;
             view.can_start = true;
             view.has_result = false;
@@ -3286,7 +3298,7 @@ fn status_from(data: Option<&ScanData>) -> StatusView {
         }
     }
     if let Some(reason) = &data.fallback {
-        view.detail = format!("Skan Win32. {reason}");
+        view.detail = tr!("Win32 scan. {0}", reason);
     }
     if let Some(text) = saved.filter(|_| view.has_result) {
         view.detail = text;

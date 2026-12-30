@@ -3,9 +3,44 @@
 //! Blocks never move, so a slot keeps its address. The slab only hands out raw
 //! pointers. Its users decide who may write a slot, see `tree::Arena`.
 
-use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::alloc::{Layout, handle_alloc_error};
 use std::marker::PhantomData;
+use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualAlloc2, VirtualFree,
+};
+
+/// Asks for 64 KiB pages, see `VirtualAlloc2`. Missing in `windows-sys`.
+const MEM_64K_PAGES: u32 = 0x2040_0000;
+
+/// Takes zeroed memory straight from the system, which adds pages only when
+/// they are touched. Pages of 64 KiB make a scan of millions of files stop for
+/// new memory 16 times less often. Windows treats them as a hint, and where it
+/// refuses them ordinary pages do. Returns null when there is no memory.
+fn map(size: usize) -> *mut u8 {
+    const KIND: u32 = MEM_RESERVE | MEM_COMMIT;
+    // SAFETY: no address, process or extra parameters are passed. The size of
+    // a request for large pages must be a multiple of the page.
+    unsafe {
+        let mut data = ptr::null_mut();
+        if size.is_multiple_of(64 * 1024) {
+            data = VirtualAlloc2(
+                ptr::null_mut(),
+                ptr::null(),
+                size,
+                KIND | MEM_64K_PAGES,
+                PAGE_READWRITE,
+                ptr::null_mut(),
+                0,
+            );
+        }
+        if data.is_null() {
+            data = VirtualAlloc(ptr::null(), size, KIND, PAGE_READWRITE);
+        }
+        data.cast()
+    }
+}
 
 /// Types for which all-zero memory is a valid value that needs no drop.
 ///
@@ -42,8 +77,7 @@ impl<T: Zeroed, const BITS: u32> Slab<T, BITS> {
         Layout::array::<T>(Self::BLOCK).expect("slab block layout")
     }
 
-    /// Provides memory for the blocks of `range`. Large zeroed allocations come
-    /// straight from the system, which adds pages only when they are touched.
+    /// Provides zeroed memory for the blocks of `range`.
     ///
     /// Callers serialize this with their own lock.
     pub(crate) fn provide(&self, range: std::ops::Range<usize>) {
@@ -52,8 +86,7 @@ impl<T: Zeroed, const BITS: u32> Slab<T, BITS> {
         }
         for block in &self.blocks[range.start >> BITS..=(range.end - 1) >> BITS] {
             if block.load(Ordering::Acquire).is_null() {
-                // SAFETY: the layout has a non-zero size.
-                let data = unsafe { alloc_zeroed(Self::layout()) }.cast::<T>();
+                let data = map(Self::layout().size()).cast::<T>();
                 if data.is_null() {
                     handle_alloc_error(Self::layout());
                 }
@@ -79,12 +112,11 @@ impl<T: Zeroed, const BITS: u32> Slab<T, BITS> {
 
 impl<T, const BITS: u32> Drop for Slab<T, BITS> {
     fn drop(&mut self) {
-        let layout = Layout::array::<T>(1 << BITS).expect("slab block layout");
         for block in &mut self.blocks {
             let data = *block.get_mut();
             if !data.is_null() {
-                // SAFETY: allocated in `provide` with the same layout.
-                unsafe { dealloc(data.cast(), layout) };
+                // SAFETY: the start of a mapping made by `map`, released once.
+                unsafe { VirtualFree(data.cast(), 0, MEM_RELEASE) };
             }
         }
     }

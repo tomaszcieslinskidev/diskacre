@@ -266,6 +266,36 @@ fn types_renaming_and_stored_scans_work_together(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_details_button_acts_at_once(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = sample("details");
+    for remembered in [false, true] {
+        let settings = Settings {
+            details_open: remembered,
+            ..Settings::default()
+        };
+        let (view, cx) = open(&dir.0, settings, cx);
+        cx.simulate_resize(size(px(1240.), px(800.)));
+        scan(&view, cx);
+        let shown = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| view.read(cx).frame(window).details > 0.)
+        };
+        assert_eq!(shown(cx), remembered);
+        for on in [!remembered, remembered] {
+            // The key, the menu and both buttons end in the same command.
+            cx.simulate_keystrokes("ctrl-p");
+            frame(&view, cx);
+            assert_eq!(shown(cx), on);
+            view.update(cx, |v, _| assert_eq!(v.current_settings().details_open, on));
+        }
+        view.update(cx, |v, _| {
+            v.model.toggle_details();
+        });
+        assert_eq!(shown(cx), !remembered);
+    }
+}
+
+#[gpui::test]
 fn keyboard_drives_the_list_and_never_confirms_a_removal(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let dir = sample("keys");

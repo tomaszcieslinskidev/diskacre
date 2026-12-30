@@ -1,12 +1,21 @@
 //! Small parts shared by all views, so the same thing looks the same everywhere.
 use super::*;
 
-/// Share of a whole with one decimal place, in Polish notation.
+/// Share of a whole with one decimal place.
 pub(super) fn percent(ratio: f64) -> String {
     if ratio > 0. && ratio < 0.0005 {
-        return "<0,1%".into();
+        return crate::lang::decimal("<0.1%".into());
     }
-    format!("{:.1}%", ratio * 100.).replace('.', ",")
+    crate::lang::decimal(format!("{:.1}%", ratio * 100.))
+}
+
+/// Share counted in tenths of a percent. Zero stands for less than one.
+pub(super) fn permille(share: u16) -> String {
+    percent(if share == 0 {
+        0.0001
+    } else {
+        f64::from(share) / 1000.
+    })
 }
 
 /// Horizontal bar filled in proportion to `ratio`.

@@ -105,7 +105,7 @@ impl AppView {
             cx.notify();
             return;
         }
-        self.open_panel(None, "Zmiany".into(), true, None, cx);
+        self.open_panel(None, tr!("Changes").into(), true, None, cx);
     }
     pub(super) fn load_delta(
         &self,
@@ -206,7 +206,11 @@ impl AppView {
             actions.push(
                 chip(
                     "copy-diff",
-                    if s.copied { "Skopiowano" } else { "Kopiuj CSV" },
+                    if s.copied {
+                        tr!("Copied")
+                    } else {
+                        tr!("Copy CSV")
+                    },
                     false,
                 )
                 .on_click(cx.listener(|v, _, _, cx| v.copy_delta(cx)))
@@ -215,16 +219,16 @@ impl AppView {
         }
         if self.baseline.is_some() {
             actions.push(
-                chip("clear-snapshot", "Usuń migawkę", false)
+                chip("clear-snapshot", tr!("Delete snapshot"), false)
                     .on_click(cx.listener(|v, _, _, cx| v.drop_snapshot(cx)))
                     .into_any_element(),
             );
         }
         if s.current.is_some() {
             let label = if self.baseline.is_some() {
-                "Zastąp migawkę"
+                tr!("Replace snapshot")
             } else {
-                "Zapisz migawkę"
+                tr!("Save snapshot")
             };
             actions.push(
                 chip("save-snapshot", label, true)
@@ -233,10 +237,10 @@ impl AppView {
             );
         }
         let head = table::Head {
-            title: "Zmiany od migawki".into(),
+            title: tr!("Changes since the snapshot").into(),
             note: match &self.baseline {
-                Some(old) => format!("Migawka z {}", crate::metadata::stamp(old.when)).into(),
-                None => "Porównuje rozmiary folderów między dwoma skanami".into(),
+                Some(old) => tr!("Snapshot from {0}", crate::metadata::stamp(old.when)).into(),
+                None => tr!("Compares folder sizes between two scans").into(),
             },
             back: false,
             nav: false,
@@ -245,8 +249,14 @@ impl AppView {
         let mut content = Vec::new();
         let mut scopes = div().flex().flex_none().gap(px(4.)).pb(px(12.));
         for (i, (title, hint)) in [
-            ("Podfoldery", "Sumy podfolderów z całą zawartością"),
-            ("Wszystkie poziomy", "Każdy folder liczy tylko własne pliki"),
+            (
+                tr!("Subfolders"),
+                tr!("Totals of the subfolders with all their contents"),
+            ),
+            (
+                tr!("All levels"),
+                tr!("Each folder counts only its own files"),
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -268,9 +278,9 @@ impl AppView {
         let Some(now) = &s.current else {
             content.push(
                 if s.failed {
-                    empty("Brak danych", "Porównanie wymaga ukończonego skanu.")
+                    empty(tr!("No data"), tr!("The comparison needs a finished scan."))
                 } else {
-                    empty("Zbieranie sum folderów…", "Esc anuluje")
+                    empty(tr!("Collecting folder totals…"), tr!("Esc cancels"))
                 }
                 .into_any_element(),
             );
@@ -283,16 +293,20 @@ impl AppView {
             .flex_wrap()
             .gap_x(px(26.))
             .gap_y(px(6.))
-            .child(figure("Teraz", format_bytes(now.total.bytes), INK))
-            .child(figure("Pliki", format_count(now.total.files), INK));
+            .child(figure(tr!("Now"), format_bytes(now.total.bytes), INK))
+            .child(figure(tr!("Files"), format_count(now.total.files), INK));
         if let Some(before) = old {
             let delta = now.total.bytes as i128 - before.total.bytes as i128;
             let files = now.total.files as i64 - before.total.files as i64;
             let tint = |n| if n == 0 { INK } else { tone(n) };
             figures = figures
-                .child(figure("Wcześniej", format_bytes(before.total.bytes), INK))
-                .child(figure("Zmiana rozmiaru", signed(delta), tint(delta)))
-                .child(figure("Zmiana liczby plików", signed_count(files), INK));
+                .child(figure(tr!("Before"), format_bytes(before.total.bytes), INK))
+                .child(figure(tr!("Change in size"), signed(delta), tint(delta)))
+                .child(figure(
+                    tr!("Change in file count"),
+                    signed_count(files),
+                    INK,
+                ));
         }
         content.push(
             div()
@@ -308,10 +322,14 @@ impl AppView {
         let limited = now.limited || old.is_some_and(|b| b.limited);
         let mut warnings = Vec::new();
         if now.total.partial || old.is_some_and(|o| o.total.partial) {
-            warnings.push("Skan był częściowy, więc brak wpisu nie potwierdza usunięcia.");
+            warnings.push(tr!(
+                "The scan was partial, so a missing entry does not confirm a deletion."
+            ));
         }
         if limited {
-            warnings.push("Przekroczono limit folderów. Dostępne są tylko sumy.");
+            warnings.push(tr!(
+                "The folder limit was exceeded. Only totals are available."
+            ));
         }
         if !warnings.is_empty() {
             content.push(
@@ -327,20 +345,20 @@ impl AppView {
         }
         let message = match (old, &self.baseline) {
             (None, Some(other)) => Some((
-                "Migawka dotyczy innego folderu",
+                tr!("The snapshot is of a different folder"),
                 other.path.display().to_string(),
             )),
             (None, None) => Some((
-                "Nie ma jeszcze migawki",
-                "Zapisz migawkę, a po kolejnym skanie tego folderu zobaczysz tu, co urosło, a co zmalało.".into(),
+                tr!("There is no snapshot yet"),
+                tr!("Save a snapshot. After the next scan of this folder you will see here what grew and what shrank.").into(),
             )),
             (Some(before), _) if Arc::ptr_eq(now, before) => Some((
-                "Migawka zapisana",
-                "Odśwież skan (F5) i wróć tutaj, aby zobaczyć zmiany.".into(),
+                tr!("Snapshot saved"),
+                tr!("Refresh the scan (F5) and come back here to see the changes.").into(),
             )),
             _ if s.rows.is_empty() && !limited => Some((
-                "Bez zmian",
-                "Rozmiary i liczby plików są takie same jak w migawce.".into(),
+                tr!("No change"),
+                tr!("Sizes and file counts are the same as in the snapshot.").into(),
             )),
             _ => None,
         };
@@ -360,12 +378,12 @@ impl AppView {
             .px(px(12.))
             .pb(px(10.));
         for (i, label) in [
-            "Wszystkie",
-            "Wzrost",
-            "Spadek",
-            "Nowe",
-            "Usunięte",
-            "Tylko liczba plików",
+            tr!("All"),
+            tr!("Growth"),
+            tr!("Decrease"),
+            tr!("New"),
+            tr!("Removed"),
+            tr!("Only file count"),
         ]
         .into_iter()
         .enumerate()
@@ -397,19 +415,19 @@ impl AppView {
                         .text_color(color(SUCCESS))
                         .child(format!("−{}", format_bytes(down))),
                 )
-                .child(
-                    div()
-                        .text_color(color(INK_DIM))
-                        .child(format!("{} pozycji", format_count(s.visible.len() as u64))),
-                ),
+                .child(div().text_color(color(INK_DIM)).child(trn!(
+                    s.visible.len() as u64,
+                    "{0} item|{0} items",
+                    format_count(s.visible.len() as u64)
+                ))),
         );
         content.push(filters.into_any_element());
         let mut header = table::head_row()
-            .child(table::head_cell("Folder", None))
-            .child(table::head_cell("Stan", Some(CELL)))
-            .child(table::head_cell("Wcześniej", Some(CELL)))
-            .child(table::head_cell("Teraz", Some(CELL)));
-        for (i, label) in ["Zmiana", "Pliki"].into_iter().enumerate() {
+            .child(table::head_cell(tr!("Folder"), None))
+            .child(table::head_cell(tr!("Status"), Some(CELL)))
+            .child(table::head_cell(tr!("Before"), Some(CELL)))
+            .child(table::head_cell(tr!("Now"), Some(CELL)));
+        for (i, label) in [tr!("Change"), tr!("Files")].into_iter().enumerate() {
             let on = s.by_files == (i == 1);
             header = header.child(
                 table::head_cell(
@@ -436,7 +454,7 @@ impl AppView {
         }
         content.push(header.into_any_element());
         if s.visible.is_empty() {
-            content.push(empty("Brak zmian tego rodzaju", "").into_any_element());
+            content.push(empty(tr!("No changes of this kind"), "").into_any_element());
             return self.report_frame(width, head, content, cx);
         }
         let list = uniform_list(

@@ -8,7 +8,7 @@ use crate::tree::{FileMeta, NodeId, Space, Tree};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -50,7 +50,7 @@ pub struct Header {
 }
 
 fn damaged() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "plik jest uszkodzony")
+    io::Error::new(io::ErrorKind::InvalidData, tr!("the file is damaged"))
 }
 
 fn put(out: &mut Vec<u8>, mut value: u64) {
@@ -63,11 +63,14 @@ fn put(out: &mut Vec<u8>, mut value: u64) {
 
 struct Input<R>(R);
 
-impl<R: Read> Input<R> {
+impl<R: BufRead> Input<R> {
+    #[inline]
     fn byte(&mut self) -> io::Result<u8> {
-        let mut byte = [0];
-        self.0.read_exact(&mut byte)?;
-        Ok(byte[0])
+        let Some(&byte) = self.0.fill_buf()?.first() else {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        };
+        self.0.consume(1);
+        Ok(byte)
     }
 
     fn number(&mut self) -> io::Result<u64> {
@@ -98,13 +101,21 @@ impl<R: Read> Input<R> {
             return Err(damaged());
         }
         name.clear();
-        for _ in 0..len {
-            name.push(if wide {
-                let low = self.byte()?;
-                u16::from_le_bytes([low, self.byte()?])
-            } else {
-                u16::from(self.byte()?)
-            });
+        let len = len as usize;
+        let ready = self.0.fill_buf()?;
+        if !wide && ready.len() >= len {
+            // The usual case: the whole name is in the buffer.
+            name.extend(ready[..len].iter().map(|&byte| u16::from(byte)));
+            self.0.consume(len);
+        } else {
+            for _ in 0..len {
+                name.push(if wide {
+                    let low = self.byte()?;
+                    u16::from_le_bytes([low, self.byte()?])
+                } else {
+                    u16::from(self.byte()?)
+                });
+            }
         }
         let unit = |c: char| c as u16;
         let letter = |u: u16| u < 128 && (u as u8).is_ascii_alphabetic();
@@ -179,14 +190,14 @@ pub fn save(
     done: &AtomicU64,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    let busy = || io::Error::other("wynik zmienił się podczas zapisu");
+    let busy = || io::Error::other(tr!("the result changed while it was being saved"));
     let (revision, header, base) = {
         let data = read_data(shared);
         if !data.phase.is_terminal() || data.phase == ScanPhase::RootFailed {
-            return Err(io::Error::other("nie ma ukończonego skanu"));
+            return Err(io::Error::other(tr!("there is no finished scan")));
         }
         let header = json!({
-            "root": root.to_str().ok_or_else(|| io::Error::other("ścieżka zawiera błędne znaki"))?,
+            "root": root.to_str().ok_or_else(|| io::Error::other(tr!("the path contains invalid characters")))?,
             "when": data.saved.unwrap_or(when),
             "elapsed_ms": data.elapsed_ms.unwrap_or(0.),
             "mft": data.mft,
@@ -279,7 +290,7 @@ fn open(path: &Path) -> io::Result<(Input<BufReader<File>>, Header)> {
     if &marker != MARKER {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "to nie jest plik skanu tego programu",
+            tr!("this is not a scan file of this app"),
         ));
     }
     let mut len = [0; 4];
@@ -419,7 +430,7 @@ struct Batch {
 
 impl Batch {
     /// Reads the next entries and tells whether they were the last ones.
-    fn read<R: Read>(
+    fn read<R: BufRead>(
         &mut self,
         input: &mut Input<R>,
         all_drives: bool,
@@ -618,6 +629,27 @@ mod tests {
             .collect();
         assert_eq!(names, ["12\u{FFFD}30.txt", "..\u{FFFD}x"]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn values_split_between_buffers_are_read_whole() {
+        let mut bytes = Vec::new();
+        put(&mut bytes, 300);
+        put(&mut bytes, 9);
+        bytes.extend(b"plik1.txt");
+        put(&mut bytes, 2);
+        bytes.extend("ż1".encode_utf16().flat_map(u16::to_le_bytes));
+        for capacity in 1..=bytes.len() {
+            let mut input = Input(BufReader::with_capacity(capacity, &bytes[..]));
+            let mut name = Vec::new();
+            assert_eq!(input.number().unwrap(), 300);
+            input.name(false, false, &mut name).unwrap();
+            assert_eq!(String::from_utf16_lossy(&name), "plik1.txt");
+            input.name(true, false, &mut name).unwrap();
+            assert_eq!(String::from_utf16_lossy(&name), "ż1");
+            let end = input.byte().unwrap_err();
+            assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
+        }
     }
 
     #[test]

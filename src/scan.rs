@@ -60,10 +60,10 @@ pub(crate) enum TerminalStatus {
 impl TerminalStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Complete => "Zakończono",
-            Self::Partial => "Zakończono z pominięciami",
-            Self::Canceled => "Anulowano",
-            Self::RootFailed => "Nie udało się",
+            Self::Complete => tr!("Finished"),
+            Self::Partial => tr!("Finished with skipped items"),
+            Self::Canceled => tr!("Canceled"),
+            Self::RootFailed => tr!("Failed"),
         }
     }
 }
@@ -91,13 +91,13 @@ pub(crate) enum IssueKind {
 impl IssueKind {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Reparse => "punkt ponownej analizy",
-            Self::AccessDenied => "brak dostępu",
-            Self::NotFound => "wpis zniknął",
-            Self::NodeLimit => "limit liczby wpisów",
-            Self::UnknownSize => "nieznany rozmiar",
-            Self::Mft => "niepełny odczyt MFT",
-            Self::Io => "błąd odczytu",
+            Self::Reparse => tr!("reparse point"),
+            Self::AccessDenied => tr!("access denied"),
+            Self::NotFound => tr!("the entry disappeared"),
+            Self::NodeLimit => tr!("entry limit"),
+            Self::UnknownSize => tr!("size unknown"),
+            Self::Mft => tr!("incomplete MFT read"),
+            Self::Io => tr!("read error"),
         }
     }
 }
@@ -675,7 +675,7 @@ impl ScanSession {
                 Err(error) => finish(
                     data,
                     TerminalStatus::RootFailed,
-                    Some(format!("Nie udało się otworzyć skanu: {error}")),
+                    Some(tr!("Could not open the scan: {0}", error)),
                 ),
             }
         })
@@ -782,19 +782,19 @@ impl BranchRefresh {
             let mut fresh = write_data(&fresh);
             let phase = fresh.phase;
             let outcome = match phase {
-                ScanPhase::Canceled => Err("Anulowano odświeżanie folderu.".to_owned()),
+                ScanPhase::Canceled => Err(tr!("Refreshing the folder was canceled.").to_owned()),
                 ScanPhase::RootFailed => match std::fs::symlink_metadata(&path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         write_data(&target).remove_entries(&[node]);
                         Ok(())
                     }
-                    _ => Err(format!(
-                        "Nie udało się odświeżyć folderu: {}",
-                        fresh.reason.as_deref().unwrap_or("błąd odczytu")
+                    _ => Err(tr!(
+                        "Could not refresh the folder: {0}",
+                        fresh.reason.as_deref().unwrap_or(tr!("read error"))
                     )),
                 },
                 _ if write_data(&target).apply_branch(node, &mut fresh) => Ok(()),
-                _ => Err("Folder nie należy już do wyniku skanu.".to_owned()),
+                _ => Err(tr!("The folder is no longer part of the scan.").to_owned()),
             };
             *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(outcome);
             crate::wake::notify();
@@ -806,7 +806,7 @@ impl BranchRefresh {
         {
             session.cancel();
             *result.lock().unwrap_or_else(|error| error.into_inner()) =
-                Some(Err("Nie udało się uruchomić odświeżania.".to_owned()));
+                Some(Err(tr!("Could not start refreshing.").to_owned()));
         }
         Self { session, result }
     }
@@ -1005,8 +1005,8 @@ fn run_roots(roots: Vec<PathBuf>, workers: usize, data: &SharedData, cancelled: 
     if folders.is_empty() {
         let reason = match failures.first() {
             Some(error) if single => error.to_string(),
-            Some(error) => format!("Nie udało się otworzyć żadnego dysku: {error}"),
-            None => "Nie udało się otworzyć żadnego dysku: brak korzeni".to_owned(),
+            Some(error) => tr!("Could not open any drive: {0}", error),
+            None => tr!("Could not open any drive: no roots").to_owned(),
         };
         finish(data, TerminalStatus::RootFailed, Some(reason));
         return;
@@ -1047,7 +1047,7 @@ fn try_mft(root: &std::path::Path, shared: &SharedData, cancelled: &AtomicBool) 
         .unwrap_or_default()
         .strip_prefix("\\Device\\HarddiskVolume");
     if !suffix.is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())) {
-        write_data(shared).fallback = Some("MFT wymaga bezpośredniej litery wolumenu NTFS.".into());
+        write_data(shared).fallback = Some(tr!("MFT needs a plain NTFS drive letter.").into());
         return false;
     }
     let stop = || cancelled.load(Ordering::Relaxed);
@@ -1087,9 +1087,11 @@ fn try_mft(root: &std::path::Path, shared: &SharedData, cancelled: &AtomicBool) 
         Ok(s) if crate::mft::is_complete(&data.tree, &s) => (TerminalStatus::Complete, None),
         Ok(s) => (
             TerminalStatus::Partial,
-            Some(format!(
-                "MFT: osierocone wpisy {}, błędne rekordy {}, pominięte punkty ponownej analizy {}.",
-                s.orphans, s.invalid, s.reparse_skipped
+            Some(tr!(
+                "MFT: orphaned entries {0}, bad records {1}, skipped reparse points {2}.",
+                s.orphans,
+                s.invalid,
+                s.reparse_skipped
             )),
         ),
         Err(e) => (TerminalStatus::Partial, Some(e.message())),
@@ -1652,7 +1654,7 @@ mod tests {
         let inspect = |id| crate::metadata::inspect(&data, root, id, &cancel).unwrap();
         let folder = inspect(sub);
         use crate::metadata::Fact;
-        assert_eq!(folder.summary, "2 plików, 0 folderów");
+        assert_eq!(folder.summary, "2 pliki, 0 folderów");
         assert_eq!(folder.fact(Fact::EmptyFiles), Some("1"));
         let info = inspect(file);
         assert_eq!(info.fact(Fact::HardLinks), Some("2"));

@@ -42,12 +42,12 @@ impl Change {
     }
     pub fn status(&self) -> &'static str {
         match (self.before, self.now) {
-            (None, _) => "Tylko teraz",
-            (_, None) => "Tylko wcześniej",
-            _ if self.delta() > 0 => "Wzrost",
-            _ if self.delta() < 0 => "Spadek",
-            _ if self.before != self.now => "Zmiana",
-            _ => "Bez zmian",
+            (None, _) => tr!("Only now"),
+            (_, None) => tr!("Only before"),
+            _ if self.delta() > 0 => tr!("Growth"),
+            _ if self.delta() < 0 => tr!("Decrease"),
+            _ if self.before != self.now => tr!("Change"),
+            _ => tr!("No change"),
         }
     }
 }
@@ -374,7 +374,7 @@ pub fn compare(old: &Snapshot, new: &Snapshot) -> Option<Vec<Change>> {
         }
         rows.push(Change {
             name: if key.is_empty() {
-                "[Pliki bezpośrednio w folderze]".into()
+                tr!("[Files directly in the folder]").into()
             } else {
                 String::from_utf16_lossy(key)
             },
@@ -393,9 +393,10 @@ pub fn compare(old: &Snapshot, new: &Snapshot) -> Option<Vec<Change>> {
 }
 
 pub fn csv<'a>(rows: impl IntoIterator<Item = &'a Change>, partial: bool) -> String {
-    let mut out = String::from(
-        "Nazwa;Stan;Bajty wcześniej;Bajty teraz;Zmiana bajtów;Zmiana plików;Niepełne\r\n",
-    );
+    let mut out = String::from(tr!(
+        "Name;Status;Bytes before;Bytes now;Change in bytes;Change in files;Incomplete"
+    ));
+    out.push_str("\r\n");
     for r in rows {
         let label = r.name.replace('"', "\"\"");
         let prefix = if label.trim_start().starts_with(['=', '+', '-', '@']) {
@@ -412,9 +413,9 @@ pub fn csv<'a>(rows: impl IntoIterator<Item = &'a Change>, partial: bool) -> Str
             r.delta(),
             r.file_delta(),
             if partial || r.before.is_some_and(|s| s.partial) || r.now.is_some_and(|s| s.partial) {
-                "tak"
+                tr!("yes")
             } else {
-                "nie"
+                tr!("no")
             }
         );
     }

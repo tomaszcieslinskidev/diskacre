@@ -1,16 +1,18 @@
 #requires -Version 5.1
 <#
-Builds the portable release package for disk-dfs:
-runs gate.ps1 (unless -SkipGates), stages a single friendly-named
-AnalizatorDysku.exe with README.txt, manifest.json and SHA256SUMS.txt,
-creates a portable ZIP, copies the standalone EXE next to it and writes
-package-report.json.
+Builds the public release of DiskAcre:
+runs gate.ps1 (unless -SkipGates), builds the program without local paths in
+it, and writes the files to publish: DiskAcre.exe, a ZIP with the program,
+README.txt and all licences, THIRD-PARTY-LICENSES.txt and SHA256SUMS.txt.
+Gate logs and package-report.json go to a separate "internal" folder.
+Needs cargo-about for the licences of the libraries.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [string]$GuiDebugTargetDir = "target\gpui-debug",
     [string]$GuiReleaseTargetDir = "target\gpui-release",
+    [string]$PublicTargetDir = "target\public",
     [string]$Version = "",
     [switch]$SkipGates
 )
@@ -37,12 +39,6 @@ function Stop-Packaging([string]$Message) {
 
 function Get-Sha256Lower([string]$FilePath) {
     return (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-
-function Sort-Ordinal([string[]]$Values) {
-    $copy = [string[]]$Values.Clone()
-    [Array]::Sort($copy, [StringComparer]::OrdinalIgnoreCase)
-    return ,$copy
 }
 
 function Get-ToolVersion([string]$Tool, [string]$Flag) {
@@ -104,7 +100,8 @@ if ([IO.Directory]::Exists($outputPath)) {
 }
 
 # 2. Run the quality gate unless skipped.
-$logsDir = Join-Path $outputPath 'logs'
+$internalDir = Join-Path $outputPath 'internal'
+$logsDir = Join-Path $internalDir 'logs'
 $gatesPassed = $null
 if (-not $SkipGates) {
     $gatePath = Join-Path $repoRoot 'gate.ps1'
@@ -139,138 +136,124 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
     $Version = $versionMatch.Groups[1].Value
 }
-$packageName = "AnalizatorDysku-$Version-x64"
-$zipName = "$packageName-portable.zip"
-$standaloneExeName = 'AnalizatorDysku.exe'
+$packageName = "DiskAcre-$Version-x64"
+$zipName = "$packageName.zip"
+$exeName = 'DiskAcre.exe'
+$licencesName = 'THIRD-PARTY-LICENSES.txt'
 
-# 4. Verify that the required release build exists.
-$releaseExe = Join-Path (Resolve-RepoPath $GuiReleaseTargetDir) 'release\disk-dfs.exe'
-if (-not [IO.File]::Exists($releaseExe)) {
-    Stop-Packaging "Release executable not found: $releaseExe (build with --features gui first)."
+# 4. Build the windowed program. The flags replace the ones of .cargo/config.toml,
+# so the static CRT is repeated here. Later prefixes win over earlier ones.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$publicTarget = Resolve-RepoPath $PublicTargetDir
+$flags = @(
+    '-C', 'target-feature=+crt-static',
+    "--remap-path-prefix=$env:USERPROFILE=home",
+    "--remap-path-prefix=$cargoHome=cargo",
+    "--remap-path-prefix=$repoRoot=diskacre",
+    "--remap-path-prefix=$publicTarget=target"
+)
+$sources = Join-Path $cargoHome 'registry\src'
+if ([IO.Directory]::Exists($sources)) {
+    foreach ($index in [IO.Directory]::GetDirectories($sources)) {
+        $flags += "--remap-path-prefix=$index=crates"
+    }
+}
+$previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$previous = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$buildLog = Join-Path $logsDir 'public-build.log'
+$licencesPath = Join-Path $outputPath $licencesName
+try {
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+    & cargo build --locked --release --features gui --bin diskacre-gui --target-dir $publicTarget 2>&1 |
+        ForEach-Object { [string]$_ } | Out-File -FilePath $buildLog -Encoding utf8
+    $buildExit = $LASTEXITCODE
+} finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
+}
+if ($buildExit -ne 0) {
+    Stop-Packaging "The release build failed (exit code $buildExit). Log: $buildLog"
+}
+& cargo about generate about.hbs --features gui --fail -o $licencesPath 2>&1 |
+    ForEach-Object { [string]$_ } | Out-File -FilePath (Join-Path $logsDir 'licences.log') -Encoding utf8
+$aboutExit = $LASTEXITCODE
+$ErrorActionPreference = $previous
+if ($aboutExit -ne 0 -or -not [IO.File]::Exists($licencesPath)) {
+    Stop-Packaging "cargo about failed (exit code $aboutExit). Install it with: cargo install --locked cargo-about --features cli"
+}
+$exePath = Join-Path $outputPath $exeName
+Copy-Item -LiteralPath (Join-Path $publicTarget 'release\diskacre-gui.exe') -Destination $exePath
+
+# 5. Add the parts that cargo-about does not list.
+$rule = '=' * 80
+$licences = [IO.File]::ReadAllText($licencesPath).Replace("`r`n", "`n").TrimEnd()
+$licences += "`n`n$rule`nRust standard library (https://github.com/rust-lang/rust)`n" +
+    "Copyright (c) The Rust Project Contributors. Used under the MIT License or`n" +
+    "the Apache License 2.0; the texts of both are above.`n"
+foreach ($font in @('OFL-IBMPlexSans.txt', 'OFL-JetBrainsMono.txt')) {
+    $text = [IO.File]::ReadAllText((Join-Path $repoRoot "assets\fonts\$font")).Replace("`r`n", "`n").Trim()
+    $licences += "`n$rule`nFont: $($font.Substring(4).Replace('.txt', ''))`n$('-' * 80)`n`n$text`n"
+}
+[IO.File]::WriteAllText($licencesPath, $licences.Replace("`n", "`r`n"), $utf8NoBom)
+
+# 6. Refuse to publish a program that names this account or this folder.
+$bytes = [IO.File]::ReadAllBytes($exePath)
+$searched = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+foreach ($private in @($env:USERPROFILE, $env:USERNAME, $env:COMPUTERNAME, $repoRoot)) {
+    foreach ($form in @($private, $private.Replace('\', '/'), $private.Replace('\', '\\'))) {
+        $wide = [Text.Encoding]::GetEncoding(28591).GetString([Text.Encoding]::Unicode.GetBytes($form))
+        if ($searched.IndexOf($form, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $searched.IndexOf($wide, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Stop-Packaging "The program contains a private name: $form"
+        }
+    }
+}
+$details = (Get-Item -LiteralPath $exePath).VersionInfo
+if ($details.ProductName -ne 'DiskAcre' -or $details.ProductVersion -ne $Version) {
+    Stop-Packaging "Wrong file details: '$($details.ProductName)' '$($details.ProductVersion)'."
 }
 
-# 5. Stage the package contents: one portable EXE plus README.txt.
-$stagingRoot = Join-Path $outputPath 'staging'
+# 7. Create the ZIP with one folder inside.
+$stagingRoot = Join-Path $internalDir 'staging'
 $packageRoot = Join-Path $stagingRoot $packageName
 [void][IO.Directory]::CreateDirectory($packageRoot)
-
-$exeDest = Join-Path $packageRoot $standaloneExeName
-Copy-Item -LiteralPath $releaseExe -Destination $exeDest -Force
-
-$readmeDest = Join-Path $packageRoot 'README.txt'
-$readmeText = @'
-Analizator dysku - wersja portable (Windows 11 x64)
-
-Uruchamianie
-- Kliknij dwukrotnie AnalizatorDysku.exe - otworzy sie okno programu.
-- Program nie wymaga instalacji ani uprawnien administratora.
-- Wszystko jest w jednym pliku EXE (statyczne CRT), wiec nie potrzebujesz
-  zadnych dodatkowych bibliotek ani pakietu VC++ Redistributable.
-- Program nic nie instaluje. Ustawienia, ulubione, historie skanow i migawki
-  zapisuje w folderze %APPDATA%\AnalizatorDysku.
-- Skaner czyta wylacznie metadane systemu plikow (nazwy, rozmiary, daty)
-  i niczego nie modyfikuje.
-- Zawartosc plikow jest czytana tylko w wyszukiwaniu duplikatow, ktore
-  uruchamiasz samodzielnie.
-- Przeniesienie do Kosza wymaga potwierdzenia w osobnym oknie.
-
-Wymagania
-- Windows 11 x64.
-
-Parametry wiersza polecen (opcjonalnie)
-- AnalizatorDysku.exe --help - lista dostepnych trybow (skan w konsoli,
-  --golden, --scale, --profile, --smoke, --gui i inne).
-'@
-[IO.File]::WriteAllText($readmeDest, $readmeText + "`n", $utf8NoBom)
-
-# Payload files listed in manifest.json (everything except manifest.json and SHA256SUMS.txt).
-$payloadEntries = @(
-    @{ rel = 'AnalizatorDysku.exe'; full = $exeDest },
-    @{ rel = 'README.txt'; full = $readmeDest }
-)
-$payloadRels = @($payloadEntries | ForEach-Object { $_.rel })
-$sortedPayloadRels = Sort-Ordinal $payloadRels
-$manifestFiles = New-Object System.Collections.ArrayList
-foreach ($rel in $sortedPayloadRels) {
-    $entry = $payloadEntries | Where-Object { $_.rel -ceq $rel } | Select-Object -First 1
-    $fileInfo = Get-Item -LiteralPath $entry.full
-    [void]$manifestFiles.Add([ordered]@{
-        path = $rel
-        bytes = [long]$fileInfo.Length
-        sha256 = (Get-Sha256Lower $entry.full)
-    })
+Copy-Item -LiteralPath $exePath, $licencesPath -Destination $packageRoot
+foreach ($own in @('LICENSE-MIT', 'LICENSE-APACHE')) {
+    Copy-Item -LiteralPath (Join-Path $repoRoot $own) -Destination (Join-Path $packageRoot "$own.txt")
 }
+$readme = [IO.File]::ReadAllText((Join-Path $repoRoot 'assets\release\README.txt'), [Text.Encoding]::UTF8)
+$readme = $readme.Replace("`r`n", "`n").Replace('{VERSION}', $Version).Replace("`n", "`r`n")
+[IO.File]::WriteAllText((Join-Path $packageRoot 'README.txt'), $readme, (New-Object System.Text.UTF8Encoding($true)))
+$zipPath = Join-Path $outputPath $zipName
+Compress-Archive -Path $packageRoot -DestinationPath $zipPath
+Remove-Item -LiteralPath $stagingRoot -Recurse -Force
 
-$builtAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-$manifest = [ordered]@{
+# 8. Checksums to publish and a report to keep.
+$published = @($exeName, $zipName, $licencesName)
+$sums = $published | ForEach-Object { "{0}  {1}" -f (Get-Sha256Lower (Join-Path $outputPath $_)), $_ }
+[IO.File]::WriteAllText((Join-Path $outputPath 'SHA256SUMS.txt'), ($sums -join "`n") + "`n", $utf8NoBom)
+
+$changes = @(& git status --porcelain)
+$report = [ordered]@{
     name = $packageName
     version = $Version
-    built_at_utc = $builtAt
     target = 'x86_64-pc-windows-msvc'
     rustc = (Get-ToolVersion 'rustc' '-V')
     cargo = (Get-ToolVersion 'cargo' '-V')
     git_commit = (Get-GitCommit)
-    portable = $true
-    static_crt = $true
-    entry_point = $standaloneExeName
-    launch = 'double-click opens the GUI window'
-    windows = 'Windows 11 x64'
-    files = @($manifestFiles.ToArray())
-    automated_gates_passed = $gatesPassed
-    notes = 'Portable single-file EXE with static CRT (no VC++ Redistributable required); Windows 11 x64; double-click opens the GUI.'
-}
-$manifestPath = Join-Path $packageRoot 'manifest.json'
-$manifestJson = $manifest | ConvertTo-Json -Depth 6
-[IO.File]::WriteAllText($manifestPath, $manifestJson + "`n", $utf8NoBom)
-
-# SHA256SUMS.txt covers every staged file except itself.
-$sumEntries = @(
-    @{ rel = 'AnalizatorDysku.exe'; full = $exeDest },
-    @{ rel = 'manifest.json'; full = $manifestPath },
-    @{ rel = 'README.txt'; full = $readmeDest }
-)
-$sumRels = Sort-Ordinal @($sumEntries | ForEach-Object { $_.rel })
-$sumLines = New-Object System.Collections.ArrayList
-foreach ($rel in $sumRels) {
-    $entry = $sumEntries | Where-Object { $_.rel -ceq $rel } | Select-Object -First 1
-    [void]$sumLines.Add(("{0}  {1}" -f (Get-Sha256Lower $entry.full), $rel))
-}
-$sumsContent = (($sumLines.ToArray()) -join "`n") + "`n"
-[IO.File]::WriteAllText((Join-Path $packageRoot 'SHA256SUMS.txt'), $sumsContent, $utf8NoBom)
-
-$packagedFileCount = [int]([IO.Directory]::GetFiles($packageRoot, '*', [IO.SearchOption]::AllDirectories).Length)
-
-# 6. Create the portable ZIP (root folder <packageName> inside the archive),
-# copy the standalone EXE next to it and remove staging.
-$zipPath = Join-Path $outputPath $zipName
-Compress-Archive -Path $packageRoot -DestinationPath $zipPath
-$zipItem = Get-Item -LiteralPath $zipPath
-$zipSha256 = Get-Sha256Lower $zipPath
-
-$standaloneExePath = Join-Path $outputPath $standaloneExeName
-Copy-Item -LiteralPath $releaseExe -Destination $standaloneExePath -Force
-$standaloneExeItem = Get-Item -LiteralPath $standaloneExePath
-$standaloneExeSha256 = Get-Sha256Lower $standaloneExePath
-
-Remove-Item -LiteralPath $stagingRoot -Recurse -Force
-
-# 7. Write the package report.
-$report = [ordered]@{
-    zip = $zipName
-    zip_path = $zipPath
-    zip_bytes = [long]$zipItem.Length
-    zip_sha256 = $zipSha256
-    exe = $standaloneExeName
-    exe_path = $standaloneExePath
-    exe_bytes = [long]$standaloneExeItem.Length
-    exe_sha256 = $standaloneExeSha256
-    version = $Version
-    files = $packagedFileCount
+    uncommitted_changes = $changes.Count
+    signed = ((Get-AuthenticodeSignature -LiteralPath $exePath).Status -eq 'Valid')
     gates_passed = $gatesPassed
+    files = @($published | ForEach-Object {
+        [ordered]@{
+            name = $_
+            bytes = [long](Get-Item -LiteralPath (Join-Path $outputPath $_)).Length
+            sha256 = (Get-Sha256Lower (Join-Path $outputPath $_))
+        }
+    })
     created_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 }
-$reportPath = Join-Path $outputPath 'package-report.json'
 $reportJson = $report | ConvertTo-Json -Depth 4
-[IO.File]::WriteAllText($reportPath, $reportJson + "`n", $utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $internalDir 'package-report.json'), $reportJson + "`n", $utf8NoBom)
 Write-Output $reportJson
 exit 0

@@ -1263,11 +1263,23 @@ impl Tree {
         }
     }
 
-    /// Recomputes `id` and its ancestors from their immediate children.
-    /// Needed after removals, because the running totals only ever grow.
-    fn rebuild_upwards(&mut self, id: NodeId) {
-        let mut current = Some(id);
-        while let Some(dir) = current {
+    /// Recomputes the given directories and all their ancestors from their
+    /// immediate children, each of them once. Needed after removals, because
+    /// the running totals only ever grow.
+    fn rebuild_upwards(&mut self, changed: impl IntoIterator<Item = NodeId>) {
+        let mut seen = std::collections::HashSet::new();
+        for id in changed {
+            let mut current = Some(id);
+            // The ancestors of a known directory are known as well.
+            while let Some(dir) = current.filter(|&dir| seen.insert(dir)) {
+                current = self.nodes[dir.index()].parent;
+            }
+        }
+        // A directory always precedes its contents, so going backwards sums
+        // every child before its parent.
+        let mut dirs: Vec<_> = seen.into_iter().collect();
+        dirs.sort_unstable_by(|a, b| b.cmp(a));
+        for dir in dirs {
             let mut acc = DirAcc::default();
             let mut child = self.nodes[dir.index()].first_child();
             while let Some(id) = child {
@@ -1291,7 +1303,6 @@ impl Tree {
             node.bytes = total.known_bytes.unwrap_or(0);
             node.set(INCOMPLETE, total.incomplete);
             node.set(OVERFLOW, total.overflow);
-            current = node.parent;
             self.dir_acc.insert(dir, acc);
         }
     }
@@ -1309,7 +1320,7 @@ impl Tree {
                 groups.entry(parent).or_default().insert(id);
             }
         }
-        for (parent, gone) in groups {
+        for (&parent, gone) in &groups {
             let mut previous: Option<NodeId> = None;
             let mut child = self.nodes[parent.index()].first_child();
             while let Some(id) = child {
@@ -1330,8 +1341,8 @@ impl Tree {
                 Some(last) => self.child_tails.insert(parent, last),
                 None => self.child_tails.remove(parent),
             };
-            self.rebuild_upwards(parent);
         }
+        self.rebuild_upwards(groups.into_keys());
     }
 
     /// Replaces everything below the directory `target` with the contents of
@@ -1372,7 +1383,7 @@ impl Tree {
         fresh.dir_acc.remove(fresh.root);
         self.dir_acc.absorb(std::mem::take(&mut fresh.dir_acc));
         self.commit_special(std::mem::take(&mut fresh.special_alloc));
-        self.rebuild_upwards(target);
+        self.rebuild_upwards([target]);
         true
     }
 
@@ -1574,6 +1585,47 @@ mod tests {
         assert!(!tree.attached(files[3]) && tree.attached(tree.root()));
         assert_eq!(tree.children(tree.root()).collect::<Vec<_>>(), [files[0]]);
         assert!(!tree.total(tree.root()).incomplete);
+    }
+
+    #[test]
+    fn detaching_from_many_folders_at_once_equals_one_by_one() {
+        // Three levels with shared ancestors, so the totals must be summed
+        // from the bottom whatever order the ids come in.
+        let build = || {
+            let mut tree = Tree::new();
+            let (mut dirs, mut files) = (vec![tree.root()], Vec::new());
+            for index in 0..40u64 {
+                let parent = dirs[index as usize / 3];
+                let dir = tree.add_dir(parent, &wide(&format!("d{index}")));
+                for file in 0..3 {
+                    let bytes = (index % 7 != file).then_some(index * 10 + file);
+                    files.push(tree.add_file(dir, &wide(&format!("f{file}")), bytes));
+                }
+                dirs.push(dir);
+            }
+            for &dir in &dirs {
+                tree.seal_dir(dir);
+            }
+            tree.finalize();
+            (tree, dirs, files)
+        };
+        let (mut together, dirs, files) = build();
+        let (mut single, ..) = build();
+        // Every other file, and a folder together with something inside it.
+        let mut ids: Vec<_> = files.iter().copied().step_by(2).collect();
+        ids.extend([dirs[5], dirs[16]]);
+        together.detach(&ids);
+        for &id in ids.iter().rev() {
+            single.detach(&[id]);
+        }
+        assert_consistent(&together);
+        for &id in dirs.iter().chain(&files) {
+            assert_eq!(together.attached(id), single.attached(id));
+            if together.attached(id) {
+                assert_eq!(together.total(id), single.total(id));
+                assert_eq!(together.dir_stats(id), single.dir_stats(id));
+            }
+        }
     }
 
     #[test]

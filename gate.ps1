@@ -1,6 +1,6 @@
 #requires -Version 5.1
 <#
-Runs the full quality gate for disk-dfs:
+Runs the full quality gate for diskacre:
 fmt, clippy/test (default and gui features) and debug/release gui builds.
 Every step is executed even if an earlier one fails; results go to
 gate-summary.json and one log file per step.
@@ -43,7 +43,7 @@ if ([string]::IsNullOrWhiteSpace($LogDirectory)) {
         $tempRoot = [IO.Path]::GetTempPath()
     }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
-    $logDir = Join-Path $tempRoot "disk-dfs-gate-$stamp"
+    $logDir = Join-Path $tempRoot "diskacre-gate-$stamp"
     [void][IO.Directory]::CreateDirectory($logDir)
 } else {
     $logDir = Resolve-RepoPath $LogDirectory

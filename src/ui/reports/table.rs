@@ -120,8 +120,8 @@ pub(super) fn tick(on: bool) -> Div {
 
 fn columns_of(page: usize) -> &'static str {
     match page {
-        LENGTHS => "Znaki",
-        _ => "Pliki",
+        LENGTHS => tr!("Characters"),
+        _ => tr!("Files"),
     }
 }
 
@@ -134,7 +134,7 @@ pub(super) fn split(path: &str, base: &str) -> (String, String) {
     );
     let parent = path.parent().unwrap_or(path);
     let folder = match parent.strip_prefix(base) {
-        Ok(rest) if rest.as_os_str().is_empty() => "w tym folderze".to_owned(),
+        Ok(rest) if rest.as_os_str().is_empty() => tr!("in this folder").to_owned(),
         Ok(rest) => rest.display().to_string(),
         Err(_) => parent.display().to_string(),
     };
@@ -159,15 +159,15 @@ impl AppView {
             .pt(px(10.))
             .pb(px(8.));
         if head.nav && !wide {
-            title = title.child(
-                chip("report-menu", "Raporty ▾", false).on_click(cx.listener(
-                    |v, event: &ClickEvent, _, cx| v.open_report_menu(event.position(), cx),
-                )),
-            );
+            title = title.child(chip("report-menu", tr!("Reports ▾"), false).on_click(
+                cx.listener(|v, event: &ClickEvent, _, cx| {
+                    v.open_report_menu(event.position(), cx)
+                }),
+            ));
         }
         if head.back {
-            title = title.child(chip("report-back", "← Wróć", false).on_click(cx.listener(
-                |v, _, _, cx| {
+            title = title.child(
+                chip("report-back", tr!("← Back"), false).on_click(cx.listener(|v, _, _, cx| {
                     let page = v
                         .report
                         .as_ref()
@@ -176,8 +176,8 @@ impl AppView {
                     if let Some(page) = page {
                         v.restore_report(page, cx);
                     }
-                },
-            )));
+                })),
+            );
         }
         title = title
             .child(
@@ -204,8 +204,8 @@ impl AppView {
             )
             .children(head.actions)
             .child(
-                chip("report-close", "Zamknij", false)
-                    .tooltip(panels::tip("Wróć do listy i mapy (Esc)"))
+                chip("report-close", tr!("Close"), false)
+                    .tooltip(panels::tip(tr!("Back to the list and map (Esc)")))
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.report = None;
                         cx.notify();
@@ -238,7 +238,7 @@ impl AppView {
         let mut nav = div()
             .id("report-nav")
             .role(Role::Navigation)
-            .aria_label("Raporty")
+            .aria_label(tr!("Reports"))
             .flex()
             .flex_col()
             .flex_none()
@@ -274,15 +274,15 @@ impl AppView {
         };
         let mut index = 0;
         for (group, places) in NAV {
-            nav = nav.child(kit::section(group).px(px(8.)));
+            nav = nav.child(kit::section(crate::lang::get(group)).px(px(8.)));
             for &(place, label) in places {
-                nav = nav.child(item(place, label, index));
+                nav = nav.child(item(place, crate::lang::get(label), index));
                 index += 1;
             }
         }
-        nav = nav.child(kit::section("Gotowe wyszukiwania").px(px(8.)));
+        nav = nav.child(kit::section(tr!("Ready-made searches")).px(px(8.)));
         for (i, preset) in PRESETS.iter().enumerate() {
-            nav = nav.child(item(Place::Preset(i), preset.0, index));
+            nav = nav.child(item(Place::Preset(i), crate::lang::get(preset.0), index));
             index += 1;
         }
         nav
@@ -301,15 +301,15 @@ impl AppView {
         let mut actions = Vec::new();
         if p.result.is_some() {
             let label = if p.copied {
-                "Skopiowano"
+                tr!("Copied")
             } else if p.picked.is_empty() {
-                "Kopiuj CSV"
+                tr!("Copy CSV")
             } else {
-                "Kopiuj CSV zaznaczenia"
+                tr!("Copy CSV of the selection")
             };
             actions.push(
                 chip("report-copy", label, false)
-                    .tooltip(panels::tip("Kopiuj tabelę do schowka (Ctrl+C)"))
+                    .tooltip(panels::tip(tr!("Copy the table to the clipboard (Ctrl+C)")))
                     .on_click(cx.listener(|v, _, _, cx| v.copy_report(cx)))
                     .into_any_element(),
             );
@@ -317,29 +317,29 @@ impl AppView {
         // The legend of the map opens a category without any filter.
         let legend = crate::analysis::kinds::FILE_KINDS
             .iter()
-            .any(|(_, name)| p.title == *name);
+            .any(|(_, name)| p.title == crate::lang::get(name));
         let (title, note): (SharedString, SharedString) = if p.copies.is_some() {
             (
-                "Te same nazwy".into(),
-                "Zgodna nazwa i rozmiar nie potwierdzają identycznej treści".into(),
+                tr!("Same names").into(),
+                tr!("The same name and size do not confirm identical contents").into(),
             )
         } else if p.title.is_empty() {
             let (title, note) = describe(p.page);
             (title.into(), note.into())
         } else {
             let from = match &p.parent {
-                Some(parent) if parent.copies.is_some() => "Te same nazwy",
-                Some(_) if p.preset.is_some() => "Gotowe wyszukiwanie",
+                Some(parent) if parent.copies.is_some() => tr!("Same names"),
+                Some(_) if p.preset.is_some() => tr!("Ready-made search"),
                 Some(parent) => describe(parent.page).0,
-                None if legend => "Kategoria z legendy mapy",
-                None => "Wynik filtrów w podfolderach",
+                None if legend => tr!("Category from the map legend"),
+                None => tr!("Filter results in subfolders"),
             };
             (p.title.clone().into(), from.into())
         };
         if p.parent.is_none() && !p.title.is_empty() && p.copies.is_none() && !legend {
             actions.insert(
                 0,
-                chip("edit-search", "Zmień filtry", false)
+                chip("edit-search", tr!("Change filters"), false)
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.report = None;
                         v.model.set_focus(Focus::FilterName);
@@ -362,11 +362,11 @@ impl AppView {
         };
         let Some(r) = &p.result else {
             let text = if p.copies.is_some() {
-                "Grupowanie nazw i rozmiarów…"
+                tr!("Grouping names and sizes…")
             } else {
-                "Liczenie statystyk folderu…"
+                tr!("Computing folder statistics…")
             };
-            let wait = empty(text, "Esc anuluje").into_any_element();
+            let wait = empty(text, tr!("Esc cancels")).into_any_element();
             return self.report_frame(width, head, vec![wait], cx);
         };
         let content = if p.general() && matches!(p.page, EXTENSIONS | CATEGORIES) {
@@ -389,33 +389,45 @@ impl AppView {
             .px(px(12.))
             .pb(px(10.));
         if let Some(groups) = r.copy_groups {
-            row = row.child(figure("Grupy", format_count(groups), INK));
+            row = row.child(figure(tr!("Groups"), format_count(groups), INK));
         }
         row = row
-            .child(figure("Rozmiar", format_bytes(r.bytes), INK))
+            .child(figure(tr!("Size"), format_bytes(r.bytes), INK))
             .when_some(r.allocated, |el, n| {
-                el.child(figure("Na dysku", format_bytes(n), INK))
+                el.child(figure(tr!("On disk"), format_bytes(n), INK))
             })
-            .child(figure("Pliki", format_count(r.files), INK));
+            .child(figure(tr!("Files"), format_count(r.files), INK));
         if p.general() {
             if p.page == EMPTY {
-                row = row.child(figure("Puste foldery", format_count(r.empty), INK));
+                row = row.child(figure(tr!("Empty folders"), format_count(r.empty), INK));
             }
             if p.page == LINKS {
-                row = row.child(figure("Dowiązania", format_count(r.links), INK));
+                row = row.child(figure(tr!("Links"), format_count(r.links), INK));
             }
         } else if p.copies.is_none() {
-            row = row.child(figure("Foldery z wynikami", format_count(r.locations), INK));
+            row = row.child(figure(
+                tr!("Folders with results"),
+                format_count(r.locations),
+                INK,
+            ));
         }
         if p.general() && matches!(p.page, EXTENSIONS | CATEGORIES) {
             let types = r.pages[EXTENSIONS].iter().filter(|r| r.count > 0).count();
-            row = row.child(figure("Typy", format_count(types as u64), INK));
+            row = row.child(figure(tr!("Types"), format_count(types as u64), INK));
         }
         let gaps = self.model.issue_count();
         row.when(r.partial || r.unknown > 0, |el| {
             let text = match (r.partial, r.unknown) {
-                (true, 0) => format!("Skan pominął {} pozycji", format_count(gaps as u64)),
-                (_, n) => format!("{} plików bez rozmiaru", format_count(n)),
+                (true, 0) => trn!(
+                    gaps as u64,
+                    "The scan skipped {0} item|The scan skipped {0} items",
+                    format_count(gaps as u64)
+                ),
+                (_, n) => trn!(
+                    n,
+                    "{0} file without a size|{0} files without a size",
+                    format_count(n)
+                ),
             };
             el.child(
                 div()
@@ -439,7 +451,7 @@ impl AppView {
     /// Two-way switch between shares of size and of the number of files.
     pub(super) fn unit_switch(&self, by_count: bool, cx: &mut Context<Self>) -> Div {
         let mut row = div().flex().flex_none().gap(px(4.));
-        for (i, label) in ["Rozmiar", "Liczba plików"].into_iter().enumerate() {
+        for (i, label) in [tr!("Size"), tr!("File count")].into_iter().enumerate() {
             row = row.child(
                 chip(("report-unit", i), label, by_count == (i == 1)).on_click(cx.listener(
                     move |v, _, _, cx| {
@@ -511,9 +523,9 @@ impl AppView {
                     .role(Role::Button)
                     .aria_label(label.clone())
                     .tooltip(panels::tip(format!(
-                        "{label}: {}, {} plików, {}",
+                        "{label}: {}, {}, {}",
                         format_bytes(row.bytes),
-                        format_count(row.count),
+                        trn!(row.count, "{0} file|{0} files", format_count(row.count)),
                         percent(ratio)
                     )))
                     .flex()
@@ -575,9 +587,9 @@ impl AppView {
         if drill {
             let mut views = div().flex().flex_none().gap(px(4.)).pr(px(12.)).pb(px(12.));
             for (id, label) in [
-                (FILES, "Pliki"),
-                (FOLDERS, "Foldery wg rozmiaru"),
-                (CROWDED, "Foldery wg liczby"),
+                (FILES, tr!("Files")),
+                (FOLDERS, tr!("Folders by size")),
+                (CROWDED, tr!("Folders by count")),
             ] {
                 views = views.child(
                     chip(("group-view", id), label, page == id)
@@ -589,10 +601,10 @@ impl AppView {
         if let Some(min) = p.copies {
             let mut sizes = div().flex().flex_none().gap(px(4.)).pr(px(12.)).pb(px(12.));
             for (i, (value, label)) in [
-                (1, "Wszystkie"),
-                (1 << 20, "Od 1 MiB"),
-                (100 << 20, "Od 100 MiB"),
-                (1 << 30, "Od 1 GiB"),
+                (1, tr!("All")),
+                (1 << 20, tr!("From 1 MiB")),
+                (100 << 20, tr!("From 100 MiB")),
+                (1 << 30, tr!("From 1 GiB")),
             ]
             .into_iter()
             .enumerate()
@@ -617,11 +629,11 @@ impl AppView {
         let count = r.pages[page].len();
         if count == 0 {
             let hint = if page == EMPTY {
-                "Każdy folder zawiera pliki albo podfoldery."
+                tr!("Every folder contains files or subfolders.")
             } else {
-                "W tym folderze nie ma pasujących pozycji."
+                tr!("This folder has no matching items.")
             };
-            content.push(empty("Nic nie znaleziono", hint).into_any_element());
+            content.push(empty(tr!("Nothing found"), hint).into_any_element());
             return content;
         }
         content.push(self.page_header(p, page, width, cx).into_any_element());
@@ -657,7 +669,7 @@ impl AppView {
             };
             cell.id(("report-sort", index))
                 .role(Role::Button)
-                .aria_label(format!("Sortuj: {label}"))
+                .aria_label(tr!("Sort: {0}", label))
                 .cursor_pointer()
                 .when(!arrow.is_empty(), |el| el.text_color(color(LINK)))
                 .hover(|s| s.text_color(color(INK)))
@@ -668,12 +680,12 @@ impl AppView {
         if pickable(page) && p.copies.is_none() {
             row = row.child(div().flex_none().w(px(14.)));
         }
-        row = row.child(sortable(0, "Nazwa", head_cell("Nazwa", None)));
+        row = row.child(sortable(0, tr!("Name"), head_cell(tr!("Name"), None)));
         if entries {
-            row = row.child(head_cell("Folder", None));
+            row = row.child(head_cell(tr!("Folder"), None));
         }
         if page == LINKS {
-            return row.child(head_cell("Cel", None));
+            return row.child(head_cell(tr!("Target"), None));
         }
         if page == EMPTY {
             return row;
@@ -683,12 +695,12 @@ impl AppView {
             let label = columns_of(page);
             row = row.child(sortable(1, label, head_cell(label, Some(COUNT))));
         }
-        row = row.child(sortable(2, "Rozmiar", head_cell("Rozmiar", Some(SIZE))));
+        row = row.child(sortable(2, tr!("Size"), head_cell(tr!("Size"), Some(SIZE))));
         if fit.allocated {
-            row = row.child(head_cell("Na dysku", Some(SIZE)));
+            row = row.child(head_cell(tr!("On disk"), Some(SIZE)));
         }
         if fit.share && page != LENGTHS {
-            row = row.child(head_cell("Udział", Some(SHARE)));
+            row = row.child(head_cell(tr!("Share"), Some(SHARE)));
         }
         row
     }
@@ -905,9 +917,9 @@ impl AppView {
         if p.picked.is_empty() {
             bar = bar.child(div().pr(px(4.)).text_color(color(INK_DIM)).child(
                 if p.page == EMPTY {
-                    "Zaznacz"
+                    tr!("Select")
                 } else {
-                    "Zaznacz największe"
+                    tr!("Select largest")
                 },
             ));
             for limit in [10usize, 50, 100].into_iter().filter(|&n| n < rows.len()) {
@@ -917,7 +929,7 @@ impl AppView {
                 );
             }
             return bar.child(
-                chip("pick-every", format!("Wszystkie ({})", rows.len()), false)
+                chip("pick-every", tr!("All ({0})", rows.len()), false)
                     .on_click(cx.listener(|v, _, _, cx| v.pick_report_files(true, cx))),
             );
         }
@@ -932,31 +944,31 @@ impl AppView {
                 .min_w_0()
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
-                .child(format!(
-                    "Zaznaczono {} z {}, {}",
+                .child(tr!(
+                    "Selected {0} of {1}, {2}",
                     p.picked.len(),
                     rows.len(),
                     format_bytes(sum)
                 )),
         )
         .child(
-            chip("pick-none", "Odznacz", false)
+            chip("pick-none", tr!("Deselect"), false)
                 .on_click(cx.listener(|v, _, _, cx| v.pick_report_files(false, cx))),
         )
         .child(
             chip(
                 "pick-copy",
                 if p.copied_path {
-                    "Skopiowano"
+                    tr!("Copied")
                 } else {
-                    "Kopiuj ścieżki"
+                    tr!("Copy paths")
                 },
                 false,
             )
             .on_click(cx.listener(|v, _, _, cx| v.copy_picked_paths(cx))),
         )
         .child(
-            chip("pick-recycle", "Przenieś do Kosza…", true)
+            chip("pick-recycle", tr!("Move to Recycle Bin…"), true)
                 .on_click(cx.listener(|v, _, _, cx| v.recycle_from_report(cx))),
         )
     }

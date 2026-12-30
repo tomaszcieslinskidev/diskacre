@@ -241,27 +241,27 @@ fn date(t: i64) -> String {
 
 fn attributes(bits: u32) -> String {
     let labels = [
-        (FILE_ATTRIBUTE_READONLY, "tylko do odczytu"),
-        (FILE_ATTRIBUTE_HIDDEN, "ukryty"),
-        (FILE_ATTRIBUTE_SYSTEM, "systemowy"),
-        (FILE_ATTRIBUTE_DIRECTORY, "folder"),
-        (FILE_ATTRIBUTE_ARCHIVE, "archiwalny"),
-        (FILE_ATTRIBUTE_NORMAL, "zwykły"),
-        (FILE_ATTRIBUTE_TEMPORARY, "tymczasowy"),
-        (FILE_ATTRIBUTE_SPARSE_FILE, "rzadki"),
-        (FILE_ATTRIBUTE_REPARSE_POINT, "reparse"),
-        (FILE_ATTRIBUTE_COMPRESSED, "skompresowany"),
-        (FILE_ATTRIBUTE_OFFLINE, "offline"),
-        (FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, "bez indeksowania"),
-        (FILE_ATTRIBUTE_ENCRYPTED, "szyfrowany"),
-        (FILE_ATTRIBUTE_INTEGRITY_STREAM, "integralność"),
-        (FILE_ATTRIBUTE_NO_SCRUB_DATA, "bez oczyszczania"),
-        (FILE_ATTRIBUTE_PINNED, "przypięty"),
-        (FILE_ATTRIBUTE_UNPINNED, "odpięty"),
-        (FILE_ATTRIBUTE_RECALL_ON_OPEN, "pobieranie przy otwarciu"),
+        (FILE_ATTRIBUTE_READONLY, tr!("read-only")),
+        (FILE_ATTRIBUTE_HIDDEN, tr!("hidden")),
+        (FILE_ATTRIBUTE_SYSTEM, tr!("system")),
+        (FILE_ATTRIBUTE_DIRECTORY, tr!("folder")),
+        (FILE_ATTRIBUTE_ARCHIVE, tr!("archive")),
+        (FILE_ATTRIBUTE_NORMAL, tr!("normal")),
+        (FILE_ATTRIBUTE_TEMPORARY, tr!("temporary")),
+        (FILE_ATTRIBUTE_SPARSE_FILE, tr!("sparse")),
+        (FILE_ATTRIBUTE_REPARSE_POINT, tr!("reparse")),
+        (FILE_ATTRIBUTE_COMPRESSED, tr!("compressed")),
+        (FILE_ATTRIBUTE_OFFLINE, tr!("offline")),
+        (FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, tr!("not indexed")),
+        (FILE_ATTRIBUTE_ENCRYPTED, tr!("encrypted")),
+        (FILE_ATTRIBUTE_INTEGRITY_STREAM, tr!("integrity")),
+        (FILE_ATTRIBUTE_NO_SCRUB_DATA, tr!("no scrubbing")),
+        (FILE_ATTRIBUTE_PINNED, tr!("pinned")),
+        (FILE_ATTRIBUTE_UNPINNED, tr!("unpinned")),
+        (FILE_ATTRIBUTE_RECALL_ON_OPEN, tr!("downloaded on open")),
         (
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-            "pobieranie przy odczycie",
+            tr!("downloaded on read"),
         ),
     ];
     labels
@@ -277,7 +277,7 @@ fn set_attributes(info: &mut Info, bits: u32) {
     info.set(
         Fact::Attributes,
         if text.is_empty() {
-            "brak szczególnych".into()
+            tr!("nothing special").into()
         } else {
             text
         },
@@ -294,11 +294,15 @@ pub fn scanned(tree: &crate::tree::Tree, id: NodeId) -> Info {
     }
     if let Some(stats) = tree.dir_stats(id) {
         info.summary = format!(
-            "{} plików, {} folderów{}",
-            format_count(stats.files),
-            format_count(stats.folders),
+            "{}, {}{}",
+            trn!(stats.files, "{0} file|{0} files", format_count(stats.files)),
+            trn!(
+                stats.folders,
+                "{0} folder|{0} folders",
+                format_count(stats.folders)
+            ),
             if tree.total(id).incomplete {
-                " (niepełne)"
+                tr!(" (incomplete)")
             } else {
                 ""
             }
@@ -418,9 +422,9 @@ pub fn inspect(data: &SharedData, root: &Path, id: NodeId, cancel: &AtomicBool) 
     }
     if !dir {
         info.summary = match (info.fact(Fact::Allocated), info.fact(Fact::Modified)) {
-            (Some(size), Some(time)) => format!("na dysku {size}, zmieniony {time}"),
-            (Some(size), None) => format!("na dysku {size}"),
-            (None, Some(time)) => format!("zmieniony {time}"),
+            (Some(size), Some(time)) => tr!("{0} on disk, changed {1}", size, time),
+            (Some(size), None) => tr!("{0} on disk", size),
+            (None, Some(time)) => tr!("changed {0}", time),
             (None, None) => String::new(),
         };
     }
@@ -534,10 +538,8 @@ mod tests {
         data.tree.seal_dir(dir);
         data.tree.finalize();
         let data = SharedData::new(data);
-        let root = std::env::temp_dir().join(format!(
-            "analizator-dysku-missing-root-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("diskacre-missing-root-{}", std::process::id()));
         let cancel = AtomicBool::new(false);
         let info = inspect(&data, &root, dir, &cancel).unwrap();
         let files = format_count(count as u64);
@@ -566,13 +568,13 @@ mod tests {
         data.tree.finalize();
         let data = SharedData::new(data);
         let root = std::env::temp_dir().join(format!(
-            "analizator-dysku-missing-root-{}-nested",
+            "diskacre-missing-root-{}-nested",
             std::process::id()
         ));
         let cancel = AtomicBool::new(false);
 
         let info = inspect(&data, &root, dir, &cancel).unwrap();
-        assert_eq!(info.summary, "4 plików, 1 folderów (niepełne)");
+        assert_eq!(info.summary, "4 pliki, 1 folder (niepełne)");
         assert_eq!(info.fact(Fact::Folders), Some("1"));
         assert_eq!(info.fact(Fact::EmptyFiles), Some("1"));
         assert_eq!(info.fact(Fact::Average), Some(format_bytes(5).as_str()));

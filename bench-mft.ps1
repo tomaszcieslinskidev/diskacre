@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z]:$')][string]$Drive,
-    [string]$Exe = (Join-Path $PSScriptRoot 'target\release\disk-dfs.exe'),
+    [string]$Exe = (Join-Path $PSScriptRoot 'target\release\diskacre.exe'),
     [ValidateRange(1, 20)][int]$Repeats = 1
 )
 $ErrorActionPreference = 'Stop'

@@ -338,7 +338,7 @@ mod tests {
         fn new() -> Self {
             let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let path =
-                std::env::temp_dir().join(format!("disk-dfs-profile-{}-{id}", std::process::id()));
+                std::env::temp_dir().join(format!("diskacre-profile-{}-{id}", std::process::id()));
             let _ = fixture::remove_scale(&path);
             Self { path }
         }

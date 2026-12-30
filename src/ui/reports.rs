@@ -36,31 +36,31 @@ pub(super) enum Place {
 
 const NAV: [(&str, &[(Place, &str)]); 3] = [
     (
-        "Największe",
+        "Largest",
         &[
-            (Place::Page(FILES), "Pliki"),
-            (Place::Page(FOLDERS), "Foldery"),
-            (Place::Page(CROWDED), "Foldery z wieloma plikami"),
-            (Place::Page(LENGTHS), "Najdłuższe ścieżki"),
+            (Place::Page(FILES), "Files"),
+            (Place::Page(FOLDERS), "Folders"),
+            (Place::Page(CROWDED), "Folders with many files"),
+            (Place::Page(LENGTHS), "Longest paths"),
         ],
     ),
     (
-        "Podział miejsca",
+        "Breakdown of space",
         &[
-            (Place::Page(CATEGORIES), "Typy plików"),
-            (Place::Page(SIZES), "Rozmiary"),
-            (Place::Page(AGES), "Wiek"),
-            (Place::Page(4), "Atrybuty"),
+            (Place::Page(CATEGORIES), "File types"),
+            (Place::Page(SIZES), "Sizes"),
+            (Place::Page(AGES), "Age"),
+            (Place::Page(4), "Attributes"),
         ],
     ),
     (
-        "Porządki",
+        "Cleanup",
         &[
-            (Place::Page(10), "Do sprawdzenia"),
-            (Place::Identical, "Duplikaty"),
-            (Place::SameNames, "Te same nazwy"),
-            (Place::Page(EMPTY), "Puste foldery"),
-            (Place::Page(LINKS), "Dowiązania"),
+            (Place::Page(10), "To review"),
+            (Place::Identical, "Duplicates"),
+            (Place::SameNames, "Same names"),
+            (Place::Page(EMPTY), "Empty folders"),
+            (Place::Page(LINKS), "Links"),
         ],
     ),
 ];
@@ -68,72 +68,62 @@ const NAV: [(&str, &[(Place, &str)]); 3] = [
 /// Ready searches: name, extensions, smallest and largest size.
 type Preset = (&'static str, &'static str, Option<u64>, Option<u64>);
 const PRESETS: [Preset; 11] = [
-    ("Od 1 GiB", "", Some(1 << 30), None),
-    ("Puste pliki", "", None, Some(0)),
-    ("Tymczasowe", "tmp,temp,part,crdownload", None, None),
-    ("Dzienniki", "log,etl,evtx,trace", None, None),
-    ("Zrzuty pamięci", "dmp,mdmp,hdmp", None, None),
-    (
-        "Kopie zapasowe",
-        "bak,bkp,backup,wbcat,tib,tibx",
-        None,
-        None,
-    ),
-    ("Instalatory", "msi,msp,msix,appx,cab", None, None),
-    (
-        "Obrazy dysków",
-        "iso,img,vhd,vhdx,vdi,vmdk,qcow2",
-        None,
-        None,
-    ),
-    ("Archiwa", "zip,7z,rar,tar,gz,bz2,xz,zst", None, None),
-    ("Wideo", "mp4,mkv,mov,avi,webm,m4v,mts", None, None),
-    ("Małe pliki do 4 KiB", "", Some(1), Some(4096)),
+    ("From 1 GiB", "", Some(1 << 30), None),
+    ("Empty files", "", None, Some(0)),
+    ("Temporary", "tmp,temp,part,crdownload", None, None),
+    ("Logs", "log,etl,evtx,trace", None, None),
+    ("Memory dumps", "dmp,mdmp,hdmp", None, None),
+    ("Backups", "bak,bkp,backup,wbcat,tib,tibx", None, None),
+    ("Installers", "msi,msp,msix,appx,cab", None, None),
+    ("Disk images", "iso,img,vhd,vhdx,vdi,vmdk,qcow2", None, None),
+    ("Archives", "zip,7z,rar,tar,gz,bz2,xz,zst", None, None),
+    ("Video", "mp4,mkv,mov,avi,webm,m4v,mts", None, None),
+    ("Small files up to 4 KiB", "", Some(1), Some(4096)),
 ];
 
 /// Title and one-line explanation of a page.
 fn describe(page: usize) -> (&'static str, &'static str) {
     match page {
         FILES => (
-            "Największe pliki",
-            "250 największych plików w tym folderze i podfolderach",
+            tr!("Largest files"),
+            tr!("The 250 largest files in this folder and its subfolders"),
         ),
         FOLDERS => (
-            "Największe foldery",
-            "250 największych folderów razem z zawartością",
+            tr!("Largest folders"),
+            tr!("The 250 largest folders with their contents"),
         ),
         EXTENSIONS | CATEGORIES => (
-            "Typy plików",
-            "Ile miejsca zajmuje każdy typ. Kliknij typ, aby zobaczyć jego pliki",
+            tr!("File types"),
+            tr!("How much space each type takes. Click a type to see its files"),
         ),
         SIZES => (
-            "Rozmiary plików",
-            "Ile plików mieści się w każdym przedziale rozmiaru",
+            tr!("Sizes of files"),
+            tr!("How many files fall into each size range"),
         ),
         4 => (
-            "Atrybuty",
-            "Plik może mieć kilka atrybutów, więc udziały nie sumują się do 100%",
+            tr!("Attributes"),
+            tr!("A file can have several attributes, so the shares do not add up to 100%"),
         ),
         EMPTY => (
-            "Puste foldery",
-            "Foldery bez plików i podfolderów, najwyżej 250",
+            tr!("Empty folders"),
+            tr!("Folders without files or subfolders, at most 250"),
         ),
         CROWDED => (
-            "Foldery z wieloma plikami",
-            "250 folderów z największą liczbą plików",
+            tr!("Folders with many files"),
+            tr!("The 250 folders with the most files"),
         ),
         LENGTHS => (
-            "Najdłuższe ścieżki",
-            "Starsze programy nie otwierają ścieżek dłuższych niż 260 znaków",
+            tr!("Longest paths"),
+            tr!("Older programs cannot open paths longer than 260 characters"),
         ),
-        AGES => ("Wiek plików", "Według daty ostatniej modyfikacji"),
+        AGES => (tr!("Age of files"), tr!("By the date of the last change")),
         10 => (
-            "Do sprawdzenia",
-            "Propozycje do przejrzenia, a nie lista śmieci. Każdy plik należy do jednej grupy",
+            tr!("To review"),
+            tr!("Suggestions to look through, not a list of junk. Each file belongs to one group"),
         ),
         _ => (
-            "Dowiązania",
-            "Symlinki, junctiony i inne punkty ponownej analizy. Skaner nie wchodzi do ich celów",
+            tr!("Links"),
+            tr!("Symlinks, junctions and other reparse points. The scanner does not follow them"),
         ),
     }
 }
@@ -219,12 +209,22 @@ impl AppView {
         let mut entries = Vec::new();
         for (_, places) in NAV {
             for (i, &(place, label)) in places.iter().enumerate() {
-                entries.push((label, place, current == Some(place), i == 0));
+                entries.push((
+                    crate::lang::get(label),
+                    place,
+                    current == Some(place),
+                    i == 0,
+                ));
             }
         }
         for (i, preset) in PRESETS.iter().enumerate() {
             let place = Place::Preset(i);
-            entries.push((preset.0, place, current == Some(place), i == 0));
+            entries.push((
+                crate::lang::get(preset.0),
+                place,
+                current == Some(place),
+                i == 0,
+            ));
         }
         self.open_places(at, entries, cx);
     }
@@ -271,7 +271,11 @@ impl AppView {
                     extension: (!extensions.is_empty()).then(|| extensions.to_owned()),
                     ..Default::default()
                 };
-                self.start_report(Some(analysis::Group::Search(filter)), name.to_owned(), cx);
+                self.start_report(
+                    Some(analysis::Group::Search(filter)),
+                    crate::lang::get(name).to_owned(),
+                    cx,
+                );
                 if let Some(p) = &mut self.report {
                     p.preset = Some(index);
                 }
@@ -329,18 +333,18 @@ impl AppView {
         let size = if size.is_empty() || size.contains("..") || size.starts_with('=') {
             size.to_owned()
         } else {
-            format!("od {size}")
+            tr!("from {0}", size)
         };
         let age = if d.age == 0 {
             String::new()
         } else {
-            crate::settings::age_label(d.age).to_lowercase()
+            crate::lang::inside_sentence(&crate::settings::age_label(d.age))
         };
         let terms: Vec<_> = [d.name.trim(), d.extension.trim(), &size, &age]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
-        let title = format!("Wyszukiwanie: {}", terms.join(", "));
+        let title = tr!("Search: {0}", terms.join(", "));
         self.start_report(
             Some(analysis::Group::Search(self.model.filter().clone())),
             title,
@@ -371,7 +375,7 @@ impl AppView {
             return;
         }
         self.report = None;
-        self.open_panel(None, "Te same nazwy".into(), false, Some(minimum), cx);
+        self.open_panel(None, tr!("Same names").into(), false, Some(minimum), cx);
     }
     fn open_panel(
         &mut self,

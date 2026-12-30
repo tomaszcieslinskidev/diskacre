@@ -1,19 +1,23 @@
 [package]
-name = "disk-dfs"
+name = "diskacre"
 version = "0.1.0"
 edition = "2024"
+description = "Disk space analyzer for Windows"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/tomaszcieslinskidev/diskacre"
 publish = false
-default-run = "disk-dfs"
+default-run = "diskacre"
 
 [[bin]]
-name = "analizator-dysku"
+name = "diskacre-gui"
 path = "src/portable.rs"
 required-features = ["gui"]
 test = false
 bench = false
 
 [features]
-gui = ["dep:gpui", "dep:gpui_platform", "dep:sha2"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:sha2", "dep:embed-resource"]
 # Renders every view in memory during tests, without opening a window.
 gui-test = ["gui", "gpui/test-support", "gpui_platform/test-support"]
 
@@ -26,11 +30,13 @@ sha2 = { version = "0.11", optional = true }
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Ioctl",
     "Win32_System_Time",
@@ -40,6 +46,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+embed-resource = { version = "3.0", optional = true }
 
 [profile.release]
 lto = "thin"

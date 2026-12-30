@@ -147,7 +147,7 @@ pub(crate) fn run(path: PathBuf, workers: usize) -> ExitCode {
         // Benchmark runs keep their fixed layout and never touch user files.
         let store = std::env::var_os("DISK_GUI_PROFILE")
             .is_none()
-            .then(Settings::directory)
+            .then(Settings::open_directory)
             .flatten();
         // `DISK_GUI_PROFILE_VIEW=full` measures with the tree, the list and the map.
         let full = std::env::var_os("DISK_GUI_PROFILE_VIEW").is_some_and(|v| v == "full");
@@ -159,13 +159,14 @@ pub(crate) fn run(path: PathBuf, workers: usize) -> ExitCode {
             },
             Settings::load,
         );
+        crate::lang::set(settings.language.unwrap_or_else(crate::lang::Lang::system));
         let bounds = window_bounds(&settings, cx);
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
                 window_min_size: Some(size(px(760.), px(480.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Analizator dysku".into()),
+                    title: Some(crate::settings::APP_NAME.into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -243,7 +244,7 @@ struct DriveButton {
 
 impl DriveButton {
     fn new(name: String) -> Self {
-        let aria = SharedString::from(format!("Ustaw źródło na {name}"));
+        let aria = SharedString::from(tr!("Set the source to {0}", name));
         let label = SharedString::new(&name);
         Self {
             name,
@@ -292,7 +293,7 @@ impl ToolbarCrumbs {
                 let aria = if index == last {
                     SharedString::default()
                 } else {
-                    SharedString::from(format!("Przejdź do folderu {label}"))
+                    SharedString::from(tr!("Go to folder {0}", label))
                 };
                 CrumbButton {
                     id: crumb.id,
@@ -414,7 +415,7 @@ struct DetailsText {
 fn root_label(path: &std::path::Path) -> String {
     match path.file_name() {
         Some(name) => name.to_string_lossy().into_owned(),
-        None if path.as_os_str().is_empty() => crate::app::ALL_DRIVES.to_owned(),
+        None if path.as_os_str().is_empty() => tr!("All drives").to_owned(),
         None => path.display().to_string(),
     }
 }
@@ -470,7 +471,7 @@ impl DetailsText {
         let reason_line = details
             .reason
             .as_ref()
-            .map(|reason| SharedString::from(format!("Powód: {reason}")));
+            .map(|reason| SharedString::from(tr!("Reason: {0}", reason)));
         Self {
             generation,
             folder,
@@ -1333,7 +1334,7 @@ impl AppView {
                 return text.clone();
             }
         }
-        let text = SharedString::from(format!("Pominięcia ({count})"));
+        let text = SharedString::from(tr!("Skipped ({0})", count));
         *self.issue_label_cache.borrow_mut() = Some((count, text.clone()));
         text
     }
@@ -1348,10 +1349,8 @@ impl AppView {
                 return text.clone();
             }
         }
-        let text = SharedString::from(format!(
-            "{}Pominięcia ({count})",
-            if focused { "▸ " } else { "" }
-        ));
+        let mark = if focused { "▸ " } else { "" };
+        let text = SharedString::from(format!("{mark}{}", tr!("Skipped ({0})", count)));
         *self.issues_title_cache.borrow_mut() = Some((count, focused, text.clone()));
         text
     }
@@ -1451,7 +1450,7 @@ impl AppView {
         if !cache.aria_valid || !same_status {
             cache.aria = match &cache.elapsed {
                 Some(text) => {
-                    SharedString::from(format!("{}, czas {text}", texts.view.phase_label))
+                    SharedString::from(tr!("{0}, time {1}", texts.view.phase_label, text))
                 }
                 None => texts.phase_label.clone(),
             };
@@ -1542,8 +1541,8 @@ impl AppView {
                         cx,
                         FieldSpec {
                             id: "source-input",
-                            label: "Źródło",
-                            placeholder: "Wpisz ścieżkę folderu lub dysku…",
+                            label: tr!("Source"),
+                            placeholder: tr!("Type the path of a folder or drive…"),
                             value: source_value.clone(),
                             focus: Focus::Source,
                             focused: source_focused,
@@ -1573,8 +1572,8 @@ impl AppView {
             bar = bar.child(action_button(
                 cx,
                 "all-drives",
-                "Wszystkie dyski",
-                "Skanuj wszystkie lokalne dyski",
+                tr!("All drives"),
+                tr!("Scan all local drives"),
                 ButtonState::new(ButtonKind::Outline).active(all_active),
                 |model| {
                     model.start_all_drives();
@@ -1584,8 +1583,8 @@ impl AppView {
                 action_button(
                     cx,
                     "pick-folder",
-                    "Wybierz folder…",
-                    "Wybierz folder w oknie systemowym (Ctrl+O)",
+                    tr!("Choose folder…"),
+                    tr!("Choose a folder in the system dialog (Ctrl+O)"),
                     ButtonState::new(ButtonKind::Outline),
                     |_| {},
                 )
@@ -1615,8 +1614,8 @@ impl AppView {
             bar = bar.child(action_button(
                 cx,
                 "btn-mft",
-                "Skan MFT",
-                "Skanuj tablicę MFT całego dysku NTFS jako administrator",
+                tr!("MFT scan"),
+                tr!("Scan the MFT of a whole NTFS drive as administrator"),
                 ButtonState::new(ButtonKind::Outline),
                 |model| {
                     model.start_mft();
@@ -1627,15 +1626,15 @@ impl AppView {
             bar = bar.child(action_button(
                 cx,
                 "btn-cancel",
-                "Anuluj",
-                "Anuluj skanowanie",
+                tr!("Cancel"),
+                tr!("Cancel the scan"),
                 ButtonState::new(ButtonKind::Secondary),
                 |model| model.cancel_scan(),
             ));
         }
         if start {
             bar = bar.child(div().flex_1()).child(
-                menu_button("btn-start-menu", "⋯", "Ustawienia i narzędzia")
+                menu_button("btn-start-menu", "⋯", tr!("Settings and tools"))
                     .text_size(px(16.))
                     .on_click(cx.listener(|v, event: &ClickEvent, _, cx| {
                         v.open_main_menu(event.position(), cx);
@@ -1680,24 +1679,24 @@ impl AppView {
             .child(segment_button(
                 cx,
                 "btn-view-list",
-                "Lista",
-                "Widok listy (Ctrl+1)",
+                tr!("List"),
+                tr!("List view (Ctrl+1)"),
                 self.report.is_none() && view_mode == ViewMode::List,
                 |model| model.set_view_mode(ViewMode::List),
             ))
             .child(segment_button(
                 cx,
                 "btn-view-split",
-                "Obie",
-                "Lista i mapa razem (Ctrl+2)",
+                tr!("Both"),
+                tr!("List and map together (Ctrl+2)"),
                 self.report.is_none() && view_mode == ViewMode::Split,
                 |model| model.set_view_mode(ViewMode::Split),
             ))
             .child(segment_button(
                 cx,
                 "btn-view-map",
-                "Mapa",
-                "Widok mapy (Ctrl+3)",
+                tr!("Map"),
+                tr!("Map view (Ctrl+3)"),
                 self.report.is_none() && view_mode == ViewMode::Map,
                 |model| model.set_view_mode(ViewMode::Map),
             ))
@@ -1706,8 +1705,8 @@ impl AppView {
                 bar.child(
                     segment_look(
                         "btn-view-types",
-                        "Typy",
-                        "Miejsce zajęte przez typy plików (Ctrl+4)",
+                        tr!("Types"),
+                        tr!("Space taken by file types (Ctrl+4)"),
                         types,
                     )
                     .on_click(cx.listener(|v, _, _, cx| v.show_types(cx))),
@@ -1715,8 +1714,8 @@ impl AppView {
                 .child(
                     segment_look(
                         "analysis",
-                        "Analiza",
-                        "Raporty o tym folderze (Ctrl+I)",
+                        tr!("Analysis"),
+                        tr!("Reports about this folder (Ctrl+I)"),
                         analysis,
                     )
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_report(cx))),
@@ -1724,8 +1723,8 @@ impl AppView {
                 .child(
                     segment_look(
                         "changes",
-                        "Zmiany",
-                        "Zmiany od zapisanej migawki (Ctrl+G)",
+                        tr!("Changes"),
+                        tr!("Changes since the saved snapshot (Ctrl+G)"),
                         changes,
                     )
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_delta(cx))),
@@ -1819,8 +1818,8 @@ impl AppView {
                 action_button(
                     cx,
                     "btn-tree",
-                    "Drzewo",
-                    "Panel drzewa folderów (Ctrl+B)",
+                    tr!("Tree"),
+                    tr!("Folder tree panel (Ctrl+B)"),
                     ButtonState::new(ButtonKind::Ghost).active(self.settings.tree_open),
                     |_| {},
                 )
@@ -1830,7 +1829,7 @@ impl AppView {
                 cx,
                 "btn-back",
                 "←",
-                "Wstecz (Alt+Strzałka w lewo)",
+                tr!("Back (Alt+Left arrow)"),
                 ButtonState::new(ButtonKind::Ghost).enabled(can_back),
                 |model| {
                     model.history_back();
@@ -1840,7 +1839,7 @@ impl AppView {
                 cx,
                 "btn-forward",
                 "→",
-                "Dalej (Alt+Strzałka w prawo)",
+                tr!("Forward (Alt+Right arrow)"),
                 ButtonState::new(ButtonKind::Ghost).enabled(can_forward),
                 |model| {
                     model.history_forward();
@@ -1850,7 +1849,7 @@ impl AppView {
                 cx,
                 "btn-up",
                 "↑",
-                "Przejdź do folderu nadrzędnego (Alt+Strzałka w górę)",
+                tr!("Go to the parent folder (Alt+Up arrow)"),
                 ButtonState::new(ButtonKind::Ghost).enabled(can_up),
                 |model| {
                     model.go_up();
@@ -1859,8 +1858,8 @@ impl AppView {
             .child(action_button(
                 cx,
                 "btn-source",
-                "Dyski",
-                "Wybierz dysk lub folder",
+                tr!("Drives"),
+                tr!("Choose a drive or folder"),
                 ButtonState::new(ButtonKind::Ghost).active(source_visible),
                 |model| {
                     model.set_focus(if model.focus() == Focus::Source {
@@ -1886,8 +1885,8 @@ impl AppView {
                         div()
                             .id("toggle-pin")
                             .role(Role::Button)
-                            .aria_label("Ulubiony folder (Ctrl+D)")
-                            .tooltip(panels::tip("Ulubiony folder (Ctrl+D)"))
+                            .aria_label(tr!("Favorite folder (Ctrl+D)"))
+                            .tooltip(panels::tip(tr!("Favorite folder (Ctrl+D)")))
                             .cursor_pointer()
                             .px(px(5.))
                             .text_size(px(18.))
@@ -1903,8 +1902,8 @@ impl AppView {
                     bar.child(action_button(
                         cx,
                         "cancel-active",
-                        "Anuluj",
-                        "Anuluj skanowanie",
+                        tr!("Cancel"),
+                        tr!("Cancel the scan"),
                         ButtonState::new(ButtonKind::Secondary),
                         |model| model.cancel_scan(),
                     ))
@@ -1914,8 +1913,8 @@ impl AppView {
                     bar.child(action_button(
                         cx,
                         "refresh-current",
-                        "Odśwież",
-                        "Odśwież bieżący folder (F5). Ctrl+F5 skanuje wszystko",
+                        tr!("Refresh"),
+                        tr!("Refresh the current folder (F5). Ctrl+F5 scans everything"),
                         ButtonState::new(ButtonKind::Ghost)
                             .enabled(self.model.refreshing().is_none()),
                         |model| match model.folder() {
@@ -1932,8 +1931,8 @@ impl AppView {
             .child(action_button(
                 cx,
                 "btn-filter",
-                "Filtr",
-                "Pokaż pola filtrów",
+                tr!("Filter"),
+                tr!("Show the filter fields"),
                 ButtonState::new(ButtonKind::Ghost).active(self.filters_visible()),
                 |model| {
                     model.set_focus(
@@ -1958,9 +1957,9 @@ impl AppView {
                     "btn-toggle-issues",
                     label,
                     if issues_open {
-                        "Ukryj listę pominięć"
+                        tr!("Hide the list of skipped items")
                     } else {
-                        "Pokaż listę pominięć"
+                        tr!("Show the list of skipped items")
                     },
                     ButtonState::new(ButtonKind::Ghost).active(issues_open),
                     |model| model.toggle_issues(),
@@ -1969,7 +1968,7 @@ impl AppView {
             );
         }
         bar.child(
-            menu_button("btn-menu", "⋯", "Eksport, ustawienia i narzędzia")
+            menu_button("btn-menu", "⋯", tr!("Export, settings and tools"))
                 .text_size(px(16.))
                 .on_click(cx.listener(|v, event: &ClickEvent, _, cx| {
                     v.open_main_menu(event.position(), cx);
@@ -2011,8 +2010,8 @@ impl AppView {
                 cx,
                 FieldSpec {
                     id: "filter-name",
-                    label: "Nazwa",
-                    placeholder: "kopia lub *.tmp",
+                    label: tr!("Name"),
+                    placeholder: tr!("copy or *.tmp"),
                     value: SharedString::new(&draft.name),
                     focus: Focus::FilterName,
                     focused: focus == Focus::FilterName,
@@ -2023,8 +2022,8 @@ impl AppView {
                 cx,
                 FieldSpec {
                     id: "filter-extension",
-                    label: "Rozszerzenie",
-                    placeholder: "zip, rar lub !tmp",
+                    label: tr!("Extension"),
+                    placeholder: tr!("zip, rar or !tmp"),
                     value: SharedString::new(&draft.extension),
                     focus: Focus::FilterExtension,
                     focused: focus == Focus::FilterExtension,
@@ -2035,7 +2034,7 @@ impl AppView {
                 cx,
                 FieldSpec {
                     id: "filter-minimum",
-                    label: "Rozmiar",
+                    label: tr!("Size"),
                     placeholder: "1 MiB..1 GiB",
                     value: SharedString::new(&draft.min_bytes),
                     focus: Focus::FilterMinimum,
@@ -2047,7 +2046,7 @@ impl AppView {
                 menu_button(
                     "filter-age",
                     format!("{} ▾", crate::settings::age_label(draft.age)),
-                    "Data ostatniej zmiany",
+                    tr!("Date of last change"),
                 )
                 .when(draft.age != 0, |el| el.text_color(color(LINK)))
                 .on_click(cx.listener(|v, event: &ClickEvent, _, cx| {
@@ -2074,9 +2073,9 @@ impl AppView {
                             .hover(|s| s.bg(color(HOVER)))
                             .tooltip(panels::tip("Ctrl+Enter"))
                             .child(if narrow {
-                                "W podfolderach"
+                                tr!("In subfolders")
                             } else {
-                                "Szukaj w podfolderach"
+                                tr!("Search in subfolders")
                             })
                             .on_click(cx.listener(|v, _, _, cx| v.search_files(cx))),
                     )
@@ -2085,13 +2084,13 @@ impl AppView {
             .child(action_button(
                 cx,
                 "btn-filter-clear",
-                "Wyczyść",
-                "Wyczyść filtry",
+                tr!("Clear"),
+                tr!("Clear filters"),
                 ButtonState::new(ButtonKind::GhostSmall),
                 |model| model.clear_filter(),
             ))
             .child(
-                menu_button("btn-filter-menu", "Zapisane ▾", "Zapisane filtry").on_click(
+                menu_button("btn-filter-menu", tr!("Saved ▾"), tr!("Saved filters")).on_click(
                     cx.listener(|v, event: &ClickEvent, _, cx| {
                         v.open_filter_menu(event.position(), cx);
                     }),
@@ -2207,22 +2206,22 @@ impl AppView {
                 }),
             );
         if columns.kind {
-            header = header.child(div().flex_none().w(px(KIND_WIDTH)).child("Typ"));
+            header = header.child(div().flex_none().w(px(KIND_WIDTH)).child(tr!("Type")));
         }
         for (i, (shown, label, column, width)) in [
-            (true, "Nazwa", SortColumn::Name, 0.),
-            (true, "Rozmiar", SortColumn::Size, SIZE_WIDTH),
+            (true, tr!("Name"), SortColumn::Name, 0.),
+            (true, tr!("Size"), SortColumn::Size, SIZE_WIDTH),
             (
                 columns.allocated,
-                "Na dysku",
+                tr!("On disk"),
                 SortColumn::Allocated,
                 SIZE_WIDTH,
             ),
-            (columns.share, "Udział", SortColumn::Size, SHARE_WIDTH),
-            (columns.files, "Pliki", SortColumn::Files, FILES_WIDTH),
+            (columns.share, tr!("Share"), SortColumn::Size, SHARE_WIDTH),
+            (columns.files, tr!("Files"), SortColumn::Files, FILES_WIDTH),
             (
                 columns.modified,
-                "Zmodyfikowano",
+                tr!("Modified"),
                 SortColumn::Modified,
                 MODIFIED_WIDTH,
             ),
@@ -2233,7 +2232,7 @@ impl AppView {
             if !shown {
                 continue;
             }
-            let active = order.column == column && label != "Udział";
+            let active = order.column == column && i != 3;
             let arrow = match (active, order.ascending) {
                 (false, _) => "",
                 (true, true) => " ↑",
@@ -2270,7 +2269,7 @@ impl AppView {
         let mut wrapper = div()
             .id("rows-list")
             .role(Role::List)
-            .aria_label("Pozycje w folderze")
+            .aria_label(tr!("Items in the folder"))
             .flex()
             .flex_col()
             .flex_1()
@@ -2290,11 +2289,11 @@ impl AppView {
                 coverage.status,
             );
             let title = match kind {
-                _ if self.model.loading_list() => "Wczytywanie listy…",
-                ListEmptyKind::Scanning => "Skanowanie…",
-                ListEmptyKind::NoMatches => "Brak dopasowań w odczytanych danych.",
-                ListEmptyKind::NoEntries => "Brak odczytanych pozycji.",
-                ListEmptyKind::EmptyFolder => "Ten folder jest pusty.",
+                _ if self.model.loading_list() => tr!("Loading the list…"),
+                ListEmptyKind::Scanning => tr!("Scanning…"),
+                ListEmptyKind::NoMatches => tr!("Nothing in the scanned data matches."),
+                ListEmptyKind::NoEntries => tr!("No items were read."),
+                ListEmptyKind::EmptyFolder => tr!("This folder is empty."),
             };
             let mut block = div()
                 .flex()
@@ -2306,7 +2305,7 @@ impl AppView {
                 .child(title);
             if kind == ListEmptyKind::NoMatches && !scanning {
                 block = block.child(
-                    kit::chip("search-below", "Szukaj w podfolderach", true)
+                    kit::chip("search-below", tr!("Search in subfolders"), true)
                         .on_click(cx.listener(|v, _, _, cx| v.search_files(cx))),
                 );
             }
@@ -2314,8 +2313,8 @@ impl AppView {
                 block = block.child(action_button(
                     cx,
                     "btn-clear-filters",
-                    "Wyczyść filtry",
-                    "Wyczyść filtry",
+                    tr!("Clear filters"),
+                    tr!("Clear filters"),
                     ButtonState::new(ButtonKind::Secondary),
                     |model| model.clear_filter(),
                 ));
@@ -2408,9 +2407,12 @@ impl AppView {
             .gap(px(2.))
             .bg(color(SURFACE))
             .text_size(px(12.));
-        let entries = std::iter::once((FOLDER_FILL, "Foldery", None))
-            .chain(FILE_KINDS.map(|(kind, label)| (default_fill(kind), label, Some(kind))))
-            .chain(std::iter::once((GROUP_FILL, "Pozostałe", None)));
+        let entries = std::iter::once((FOLDER_FILL, tr!("Folders"), None))
+            .chain(
+                FILE_KINDS
+                    .map(|(kind, label)| (default_fill(kind), crate::lang::get(label), Some(kind))),
+            )
+            .chain(std::iter::once((GROUP_FILL, tr!("Other"), None)));
         for (index, (key, name, kind)) in entries.enumerate() {
             if key == GROUP_FILL
                 && self.spotlight != Some(Spotlight::Category(key))
@@ -2441,9 +2443,9 @@ impl AppView {
                     .hover(|el| el.bg(color(HOVER)))
                     .child(map_legend(fill, name))
                     .tooltip(panels::tip(if kind.is_some() {
-                        "Kliknij, aby wyróżnić. Ctrl + klik pokazuje największe pliki"
+                        tr!("Click to highlight. Ctrl + click shows the largest files")
                     } else {
-                        "Kliknij, aby wyróżnić"
+                        tr!("Click to highlight")
                     }))
                     .on_click(cx.listener(move |v, _, window, cx| {
                         if window.modifiers().control
@@ -2493,9 +2495,9 @@ impl AppView {
                         .text_color(color(LINK))
                         .child(match &self.spotlight {
                             Some(Spotlight::Extension(e)) => {
-                                format!("Wyróżnione .{} ×", e.to_lowercase())
+                                tr!("Highlighted .{0} ×", e.to_lowercase())
                             }
-                            _ => "Wyczyść wyróżnienie ×".to_owned(),
+                            _ => tr!("Clear highlight ×").to_owned(),
                         })
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.spotlight = None;
@@ -2508,7 +2510,7 @@ impl AppView {
                 cx,
                 "map-less",
                 "−",
-                "Pokaż mniej poziomów (Ctrl+−)",
+                tr!("Show fewer levels (Ctrl+−)"),
                 ButtonState::new(ButtonKind::Outline).enabled(levels > 1),
                 move |model| model.set_map_levels(levels - 1),
             ))
@@ -2517,13 +2519,15 @@ impl AppView {
                 cx,
                 "map-more",
                 "+",
-                "Pokaż więcej poziomów (Ctrl++)",
+                tr!("Show more levels (Ctrl++)"),
                 ButtonState::new(ButtonKind::Outline).enabled(levels < MAX_MAP_LEVELS),
                 move |model| model.set_map_levels(levels + 1),
             ))
-            .child(menu_button("map-menu", "Widok ▾", "Opcje mapy").on_click(
-                cx.listener(|v, event: &ClickEvent, _, cx| v.open_map_menu(event.position(), cx)),
-            ));
+            .child(
+                menu_button("map-menu", tr!("View ▾"), tr!("Map options")).on_click(cx.listener(
+                    |v, event: &ClickEvent, _, cx| v.open_map_menu(event.position(), cx),
+                )),
+            );
         let column = div()
             .flex()
             .flex_col()
@@ -2537,21 +2541,21 @@ impl AppView {
         let Some(key) = key else {
             return column
                 .child(map_placeholder(if self.model.building() {
-                    "Wczytywanie mapy…"
+                    tr!("Loading the map…")
                 } else {
-                    "Brak danych do narysowania mapy."
+                    tr!("There is no data to draw the map.")
                 }))
                 .into_any_element();
         };
         let Some(snapshot) = self.model.layout().filter(|snapshot| snapshot.key() == key) else {
             return column
-                .child(map_placeholder("Aktualizowanie mapy…"))
+                .child(map_placeholder(tr!("Updating the map…")))
                 .into_any_element();
         };
 
         if snapshot.top_level().is_empty() {
             let message = if self.model.is_scanning() && !self.model.filter_active() {
-                "Odczytywanie rozmiarów plików…"
+                tr!("Reading file sizes…")
             } else {
                 empty_map_message(
                     self.model.filter_active(),
@@ -2856,22 +2860,23 @@ impl AppView {
             TileId::Other => {
                 let group = self.model.layout()?.other()?;
                 (
-                    "Pozostałe",
-                    format!(
-                        "{} wpisów · {}",
+                    tr!("Other"),
+                    trn!(
+                        group.len() as u64,
+                        "{0} entry · {1}|{0} entries · {1}",
                         format_count(group.len() as u64),
                         format_bytes(group.known_bytes)
                     ),
                     INK_SOFT,
-                    vec!["Kliknij, aby zobaczyć listę"],
+                    vec![tr!("Click to see the list")],
                 )
             }
             TileId::Node(id) => {
                 let meta = self.model.tile_meta(id)?;
                 let (kind, accent) = if meta.is_dir {
-                    ("Folder", WARNING)
+                    (tr!("Folder"), WARNING)
                 } else {
-                    ("Plik", LINK)
+                    (tr!("File"), LINK)
                 };
                 let subtitle = format!(
                     "{kind} · {}",
@@ -2879,8 +2884,8 @@ impl AppView {
                 );
                 let lines = match self.metadata.get(id) {
                     Some(info) if !info.summary.is_empty() => vec![info.summary.as_str()],
-                    Some(_) => vec!["Brak dodatkowych danych"],
-                    None => vec!["Pobieranie danych…"],
+                    Some(_) => vec![tr!("No further data")],
+                    None => vec![tr!("Fetching data…")],
                 };
                 (meta.name.as_str(), subtitle, accent, lines)
             }
@@ -3042,8 +3047,8 @@ impl AppView {
             .child(action_button(
                 cx,
                 "btn-hide-issues",
-                "Ukryj",
-                "Ukryj listę pominięć",
+                tr!("Hide"),
+                tr!("Hide the list of skipped items"),
                 ButtonState::new(ButtonKind::GhostSmall),
                 |model| model.toggle_issues(),
             ));
@@ -3065,7 +3070,7 @@ impl AppView {
                         .p(px(12.))
                         .text_size(px(12.))
                         .text_color(color(INK_MUTED))
-                        .child("Brak pominięć."),
+                        .child(tr!("Nothing was skipped.")),
                 )
                 .into_any_element();
         }
@@ -3096,7 +3101,7 @@ impl AppView {
                 div()
                     .id("issues-list")
                     .role(Role::List)
-                    .aria_label("Pominięcia")
+                    .aria_label(tr!("Skipped items"))
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -3142,7 +3147,7 @@ impl AppView {
                     cx,
                     "btn-message-ok",
                     "OK",
-                    "Zamknij komunikat",
+                    tr!("Close the message"),
                     ButtonState::new(ButtonKind::GhostSmall),
                     |model| model.clear_message(),
                 )
@@ -3163,15 +3168,16 @@ impl AppView {
         let (path, info) = match details {
             Some(d) => self.selection_texts(d),
             None => (
-                SharedString::new_static("Wybierz źródło skanowania"),
+                SharedString::new_static(tr!("Choose what to scan")),
                 SharedString::default(),
             ),
         };
         let (marked, marked_bytes) = self.model.marked_summary();
         let (path, info) = if marked > 1 {
             (
-                SharedString::from(format!(
-                    "Zaznaczono {} pozycji",
+                SharedString::from(trn!(
+                    marked as u64,
+                    "{0} item selected|{0} items selected",
                     format_count(marked as u64)
                 )),
                 SharedString::from(format_bytes(marked_bytes)),
@@ -3200,8 +3206,8 @@ impl AppView {
                     action_button(
                         cx,
                         "quick-recycle",
-                        "Do Kosza…",
-                        "Przenieś zaznaczenie do Kosza po potwierdzeniu (Delete)",
+                        tr!("Recycle…"),
+                        tr!("Move the selection to the Recycle Bin after confirmation (Delete)"),
                         ButtonState::new(ButtonKind::Ghost).enabled(can_recycle),
                         |_| {},
                     )
@@ -3213,8 +3219,8 @@ impl AppView {
             .child(action_button(
                 cx,
                 "zoom-folder",
-                "Powiększ",
-                "Wejdź do zaznaczonego folderu",
+                tr!("Zoom in"),
+                tr!("Enter the selected folder"),
                 ButtonState::new(ButtonKind::Ghost).enabled(can_zoom),
                 |model| {
                     model.enter_selected();
@@ -3223,8 +3229,8 @@ impl AppView {
             .child(action_button(
                 cx,
                 "btn-show-details",
-                "Szczegóły",
-                "Panel szczegółów (Ctrl+P)",
+                tr!("Details"),
+                tr!("Details panel (Ctrl+P)"),
                 ButtonState::new(ButtonKind::Ghost).active(self.model.details_open()),
                 |model| model.toggle_details(),
             ));
@@ -3232,8 +3238,8 @@ impl AppView {
             bar = bar.child(action_button(
                 cx,
                 "quick-explorer",
-                "Pokaż w Eksploratorze",
-                "Pokaż w Eksploratorze (Ctrl+E)",
+                tr!("Show in File Explorer"),
+                tr!("Show in File Explorer (Ctrl+E)"),
                 ButtonState::new(ButtonKind::Outline).enabled(can_explore),
                 |model| {
                     model.show_in_explorer();
@@ -3296,6 +3302,8 @@ impl AppView {
                         .child(texts.detail.clone()),
                 );
         }
+        let files = texts.view.files;
+        let directories = texts.view.directories.saturating_sub(1);
         let counts = div()
             .flex()
             .flex_none()
@@ -3307,14 +3315,22 @@ impl AppView {
                     .text_color(color(INK_MUTED))
                     .child(texts.files.clone()),
             )
-            .child(div().text_color(color(INK_DIM)).child("plików ·"))
+            .child(
+                div()
+                    .text_color(color(INK_DIM))
+                    .child(format!("{} ·", trn!(files, "file|files"))),
+            )
             .child(
                 div()
                     .font_family(MONO)
                     .text_color(color(INK_MUTED))
                     .child(texts.directories.clone()),
             )
-            .child(div().text_color(color(INK_DIM)).child("folderów"));
+            .child(
+                div()
+                    .text_color(color(INK_DIM))
+                    .child(trn!(directories, "folder|folders")),
+            );
         let mut bar = div()
             .flex()
             .flex_none()
@@ -3375,7 +3391,7 @@ impl AppView {
                     .model
                     .tile_meta(id)
                     .map(|meta| format!("{} · {}", meta.name, meta.size_text)),
-                Some(TileId::Other) => Some("Pozostałe · kliknij, aby przejść do listy".into()),
+                Some(TileId::Other) => Some(tr!("Other · click to go to the list").into()),
                 None => None,
             }
         } else {
@@ -3585,7 +3601,8 @@ fn action_button(
         .text_size(px(font_size))
         .font_weight(weight)
         .when(!state.enabled, |el| {
-            el.opacity(0.45).aria_description("Przycisk wyłączony")
+            el.opacity(0.45)
+                .aria_description(tr!("The button is disabled"))
         })
         .when_some(hint, |el, hint| el.tooltip(panels::tip(hint)))
         .child(label);
@@ -3821,11 +3838,11 @@ fn text_field(cx: &mut Context<AppView>, spec: FieldSpec) -> AnyElement {
 /// extension get the same category fill as their map tile.
 fn row_badge<'a>(name: &str, is_dir: bool, extension: Option<&'a str>) -> (&'a str, Option<u32>) {
     if is_dir {
-        ("Folder", None)
+        (tr!("Folder"), None)
     } else if let Some(extension) = extension {
         (extension, Some(tile_fill(false, false, 0, name)))
     } else {
-        ("Plik", None)
+        (tr!("File"), None)
     }
 }
 
@@ -3854,19 +3871,18 @@ fn row_aria(
         aria.push_str("▸ ");
     }
     if is_dir {
-        aria.push_str("Folder");
+        aria.push_str(tr!("Folder"));
     } else if let Some(extension) = extension {
-        aria.push_str("Plik ");
-        aria.push_str(extension);
+        aria.push_str(&tr!("{0} file#aria", extension));
     } else {
-        aria.push_str("Plik");
+        aria.push_str(tr!("File"));
     }
     aria.push(' ');
     aria.push_str(name);
     aria.push(' ');
     aria.push_str(size_text);
     if is_unresolved {
-        aria.push_str(" · nierozstrzygnięte");
+        aria.push_str(tr!(" · unresolved"));
     }
     aria
 }
@@ -4034,8 +4050,8 @@ fn row_element(
     }
     if columns.share {
         let percent = match row.share {
-            Some(0) if row.bytes.unwrap_or_default() > 0 => "<0,1%".to_owned(),
-            Some(n) => format!("{},{}%", n / 10, n % 10),
+            Some(0) if row.bytes.unwrap_or_default() == 0 => kit::percent(0.),
+            Some(n) => kit::permille(n),
             None => "—".to_owned(),
         };
         let fill = (44. * f32::from(row.share.unwrap_or_default()) / 1000.).min(44.);
@@ -4102,7 +4118,10 @@ fn issue_element(
     focused: bool,
 ) -> Stateful<Div> {
     let prefix = if selected { "▸ " } else { "" };
-    let aria = format!("{prefix}Pominięto {}: {}", issue.path, issue.reason);
+    let aria = format!(
+        "{prefix}{}",
+        tr!("Skipped {0}: {1}", issue.path, issue.reason)
+    );
     let path_text = format!("{prefix}{}", issue.path);
     let index = issue.index;
     div()
@@ -4396,15 +4415,14 @@ fn selected_paint_index(paints: &[TilePaint], selected: Option<NodeId>) -> Optio
 
 fn tile_measure(size: &str, share: Option<u16>) -> String {
     match share {
-        Some(0) => format!("{size} · <0,1%"),
-        Some(n) => format!("{size} · {},{}%", n / 10, n % 10),
+        Some(n) => format!("{size} · {}", kit::permille(n)),
         None => size.to_owned(),
     }
 }
 
 fn with_files(measure: String, files: Option<u64>) -> String {
     match files {
-        Some(n) => format!("{measure} · {} pl.", format_count(n)),
+        Some(n) => tr!("{0} · {1} files#short", measure, format_count(n)),
         None => measure,
     }
 }
@@ -4527,7 +4545,7 @@ fn build_map_base(model: &AppModel, snapshot: &NestedSnapshot, counts: bool) -> 
         let two_lines =
             !expanded && !is_other && tile.rect.w >= 78. && tile.rect.h >= line_px + 21.;
         let text = if is_other {
-            format!("Pozostałe ({other_count})")
+            tr!("Other ({0})", other_count)
         } else if is_dir && !two_lines && (show_size || tile.rect.w >= 108.) {
             let measure = with_files(
                 tile_measure(size_text, share.filter(|_| tile.rect.w >= 210.)),
@@ -4570,9 +4588,7 @@ fn build_map_base(model: &AppModel, snapshot: &NestedSnapshot, counts: bool) -> 
         version: model.map_version(),
         paints,
         labels: candidates,
-        aria_label: format!(
-            "Mapa zajętości: {tile_count} kafli. Kliknij kafel, aby zaznaczyć; podwójny klik na folderze otwiera folder, a na pliku otwiera plik w domyślnej aplikacji. Pełna lista wpisów jest w widoku listy."
-        )
+        aria_label: tr!("Map of used space: {0} tiles. Click a tile to select it. Double-clicking a folder opens it, and double-clicking a file opens it in its default app. The full list of entries is in the list view.", tile_count)
         .into(),
         other_pattern: gpui::pattern_slash(color(0x5D7183), 1., 7.),
     }
@@ -4617,38 +4633,31 @@ fn map_placeholder(message: &'static str) -> Div {
 }
 
 fn elapsed_label(text: &str) -> String {
-    format!("Czas: {text}")
+    tr!("Time: {0}", text)
 }
 
 fn levels_text(levels: u8) -> String {
-    format!(
-        "{levels} {}",
-        if levels == 1 { "poziom" } else { "poziomy" }
-    )
+    trn!(levels.into(), "{0} level|{0} levels", levels)
 }
 
-/// Selection-bar size and share line: "1,5 KiB  ·  12,5%".
+/// Selection-bar size and share line: "1.5 KiB  ·  12.5%".
 fn selection_info_text(size: SizeState, share: Option<Share>) -> String {
     let mut info = String::new();
     if let SizeState::Known(bytes) = size {
         info.push_str(&format_bytes(u128::from(bytes)));
     }
     if let Some(share) = share {
-        let start = info.len();
-        let _ = write!(info, "  ·  {:.1}%", share.fraction() * 100.0);
-        if let Some(dot) = info[start..].find('.') {
-            let at = start + dot;
-            info.replace_range(at..=at, ",");
-        }
+        let percent = crate::lang::decimal(format!("{:.1}%", share.fraction() * 100.0));
+        let _ = write!(info, "  ·  {percent}");
     }
     info
 }
 
 fn scan_button_label(has_result: bool, has_generation: bool, scanning: bool) -> &'static str {
     if has_result || (has_generation && !scanning) {
-        "Skanuj ponownie"
+        tr!("Scan again")
     } else {
-        "Skanuj"
+        tr!("Scan")
     }
 }
 
@@ -4660,21 +4669,24 @@ fn filter_bar_text(
     unresolved_empty: bool,
 ) -> (String, bool) {
     if let Some(error) = error {
-        return (format!("Błąd: {error}"), true);
+        return (tr!("Error: {0}", error), true);
     }
     if filter_active && matched_empty && unresolved_empty {
-        return ("Brak dopasowań w odczytanych danych.".to_string(), false);
+        return (
+            tr!("Nothing in the scanned data matches.").to_string(),
+            false,
+        );
     }
     (summary.to_string(), false)
 }
 
 fn empty_map_message(filter_active: bool, folder_exists: bool, has_rows: bool) -> &'static str {
     if filter_active {
-        "Brak dopasowań w odczytanych danych."
+        tr!("Nothing in the scanned data matches.")
     } else if folder_exists && has_rows {
-        "Brak wpisów o znanym dodatnim rozmiarze."
+        tr!("There are no entries with a known size above zero.")
     } else {
-        "Brak danych do narysowania mapy."
+        tr!("There is no data to draw the map.")
     }
 }
 
@@ -5500,7 +5512,8 @@ mod tests {
     fn levels_text_keeps_singular_and_plural_forms() {
         assert_eq!(levels_text(1), "1 poziom");
         assert_eq!(levels_text(2), "2 poziomy");
-        assert_eq!(levels_text(12), "12 poziomy");
+        assert_eq!(levels_text(6), "6 poziomów");
+        assert_eq!(levels_text(12), "12 poziomów");
     }
 
     #[test]

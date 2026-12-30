@@ -13,14 +13,14 @@ pub enum TileKind {
 }
 
 pub const FILE_KINDS: [(TileKind, &str); 8] = [
-    (TileKind::Video, "Wideo"),
-    (TileKind::Image, "Obrazy"),
+    (TileKind::Video, "Video"),
+    (TileKind::Image, "Images"),
     (TileKind::Audio, "Audio"),
-    (TileKind::Archive, "Archiwa"),
-    (TileKind::Document, "Dokumenty"),
-    (TileKind::Code, "Kod"),
-    (TileKind::Application, "Aplikacje"),
-    (TileKind::Other, "Inne pliki"),
+    (TileKind::Archive, "Archives"),
+    (TileKind::Document, "Documents"),
+    (TileKind::Code, "Code"),
+    (TileKind::Application, "Applications"),
+    (TileKind::Other, "Other files"),
 ];
 fn extension_in(ext: &str, candidates: &[&str]) -> bool {
     candidates
