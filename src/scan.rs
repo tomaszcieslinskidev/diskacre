@@ -971,14 +971,36 @@ pub(crate) fn capture(
     (tally, data.unwrap_or_else(|error| error.into_inner()))
 }
 
+/// Opens every drive at once, so a slow one does not add its time to the others.
+/// Waking a sleeping disk takes seconds: never call this under the data lock,
+/// because the window reads the same data to draw itself.
+fn open_roots<T: Send>(
+    roots: &[PathBuf],
+    open: impl Fn(&std::path::Path) -> io::Result<T> + Sync,
+) -> Vec<io::Result<T>> {
+    thread::scope(|scope| {
+        let open = &open;
+        let jobs: Vec<_> = roots
+            .iter()
+            .map(|root| scope.spawn(move || open(root)))
+            .collect();
+        jobs.into_iter()
+            .map(|job| {
+                job.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("opening the drive failed")))
+            })
+            .collect()
+    })
+}
+
 fn run_roots(roots: Vec<PathBuf>, workers: usize, data: &SharedData, cancelled: &AtomicBool) {
+    let opened = open_roots(&roots, Directory::root);
     let single = roots.len() == 1;
     let mut folders = Vec::new();
     let mut failures = Vec::new();
     {
         let mut state = write_data(data);
         let top = state.tree.root();
-        let opened: Vec<_> = roots.iter().map(|root| Directory::root(root)).collect();
         if opened.iter().any(Result::is_ok) {
             for (root, opened) in roots.iter().zip(opened) {
                 let label: Vec<u16> = root.display().to_string().encode_utf16().collect();
@@ -1909,6 +1931,28 @@ mod tests {
             data.tree.path(file, Path::new("")),
             first.path().join("a.bin")
         );
+    }
+
+    #[test]
+    fn slow_drives_open_together_and_in_order() {
+        use std::sync::Barrier;
+        // Every open waits for the other ones, so opening one by one would hang.
+        let roots: Vec<PathBuf> = ["A", "B", "C"].iter().map(PathBuf::from).collect();
+        let (barrier, (done, all)) = (Arc::new(Barrier::new(3)), std::sync::mpsc::channel());
+        thread::spawn(move || {
+            let opened = open_roots(&roots, |root| {
+                barrier.wait();
+                if root == Path::new("B") {
+                    return Err(io::Error::other("asleep"));
+                }
+                Ok(root.to_path_buf())
+            });
+            let _ = done.send(opened);
+        });
+        let opened = all.recv_timeout(Duration::from_secs(10)).expect("opened");
+        assert_eq!(opened[0].as_ref().unwrap(), Path::new("A"));
+        assert!(opened[1].is_err());
+        assert_eq!(opened[2].as_ref().unwrap(), Path::new("C"));
     }
 
     #[test]

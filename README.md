@@ -12,7 +12,7 @@ One EXE file, nothing to install. Written in Rust.
 ![Rust](https://img.shields.io/badge/Rust-2024%20edition-b7603b)
 [![License: MIT or Apache 2.0](https://img.shields.io/badge/license-MIT%20or%20Apache%202.0-5e8f55)](#license)
 
-[Features](#features) · [Speed](#speed) · [Your files are safe](#your-files-are-safe) · [Build](#build) · [Contributing](#contributing)
+[Download](#download) · [Features](#features) · [Speed](#speed) · [Your files are safe](#your-files-are-safe) · [Build](#build) · [Contributing](#contributing)
 
 </div>
 
@@ -73,9 +73,18 @@ The MFT scan is optional, still experimental, and needs administrator rights. Th
 
 ## Download
 
-There is no release to download yet. For now, [build it yourself](#build): it is one command.
+Get `DiskAcre.exe` from the [latest release](https://github.com/tomaszcieslinskidev/diskacre/releases/latest) and run it. There is nothing to
+install. You need Windows 11 on a 64-bit Intel or AMD processor.
 
-You need Windows 11 on a 64-bit Intel or AMD processor.
+The file has no digital signature yet, so Windows may show "Windows protected your PC". Choose **More info > Run anyway**
+if you downloaded it from this page. You can compare the file with `SHA256SUMS.txt` from the same release:
+
+```powershell
+Get-FileHash .\DiskAcre.exe
+```
+
+The ZIP holds the same program with a short manual in English and Polish and all licences. You can also
+[build it yourself](#build).
 
 ## Keyboard shortcuts
 
