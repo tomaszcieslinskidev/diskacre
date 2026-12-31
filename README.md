@@ -6,7 +6,9 @@
 
 **See what takes up the space on your Windows disk.**
 
-One EXE file, nothing to install. Written in Rust.
+A free, open source disk space analyzer for Windows 11. One EXE file, nothing to install. Written in Rust.
+
+**[Download](https://github.com/tomaszcieslinskidev/diskacre/releases/latest)** · **[Try it in your browser](https://www.diskacre.com)**
 
 ![Windows 11 x64](https://img.shields.io/badge/Windows%2011-x64-2f6690)
 ![Rust](https://img.shields.io/badge/Rust-2024%20edition-b7603b)
@@ -16,14 +18,15 @@ One EXE file, nothing to install. Written in Rust.
 
 </div>
 
-![The DiskAcre window: folder tree, list, map of files and details of the folder](docs/window.png)
+[![The DiskAcre window: folder tree, list, map of files and details of the folder](docs/window.png)](https://www.diskacre.com)
 
-<sub>All pictures show made-up files.</sub>
+<sub>All pictures show made-up files. You can click through a working copy of this window at
+[diskacre.com](https://www.diskacre.com) before you download anything.</sub>
 
 ## Features
 
-**A map and a list, side by side.** The bigger the tile, the more space it takes. Tiles nest up to 8 levels deep and are
-coloured by file type. Everything fills in while the scan is still running.
+**A map and a list, side by side.** The map is a treemap: the bigger the tile, the more space it takes. Tiles nest up to 8
+levels deep and are coloured by file type. Everything fills in while the scan is still running.
 
 ![The map alone: every tile is a file or a folder](docs/map.png)
 
@@ -122,8 +125,8 @@ you get only the command line scanner.
 
 ## Contributing
 
-Bug reports, corrections of translations and changes are welcome. In a bug report, please give the version from
-**⋯ → Diagnostics**.
+[Bug reports](https://github.com/tomaszcieslinskidev/diskacre/issues), corrections of translations and changes are welcome. In a bug
+report, please give the version from **⋯ → Diagnostics**.
 
 Run these before you send a change:
 
